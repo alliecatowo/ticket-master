@@ -158,6 +158,12 @@ export interface Budget {
 
 export interface StateSnapshot {
   head: number;
+  /**
+   * Whether `tm-server`'s worker loop is enabled (`GET /state` emits `workers: bool`, `false`
+   * under `--no-workers`). Optional on the wire type so older or malformed payloads fail closed to
+   * `null` in `ProjectStore` without breaking demo or older callers.
+   */
+  workers?: boolean;
   tickets: Ticket[];
   leases: Lease[];
   decisions: Decision[];
