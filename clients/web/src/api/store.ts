@@ -36,6 +36,11 @@ export interface TicketActivity {
 export interface ProjectStoreSnapshot {
   /** The last event applied to the materialized tickets. */
   head: number;
+  /**
+   * Authoritative worker-loop flag from the latest `GET /state` snapshot (`true` / `false`), or
+   * `null` before the first seed or when the payload omitted or sent a non-boolean `workers`.
+   */
+  workers: boolean | null;
   tickets: Map<TicketId, Ticket>;
   leases: Map<string, LiveLease>;
   evidence: Evidence[];
@@ -55,6 +60,11 @@ export interface ProjectStoreSnapshot {
 const RECENT_EVENTS_LIMIT = 200;
 const TIMELINE_LIMIT = 400;
 const TICKET_ID = /^[TVA]-\d+$/;
+
+/** Strictly normalize `GET /state`'s `workers` flag; any non-boolean fails closed to `null`. */
+export function normalizeWorkers(value: unknown): boolean | null {
+  return typeof value === "boolean" ? value : null;
+}
 
 /** The ticket an event is about: its payload's `ticket` when present, else its subject. */
 export function ticketOf(event: WireEvent): TicketId | undefined {
@@ -82,6 +92,7 @@ export class ProjectStore {
   private historySeq = 0;
   /** The head at the first seed: events after it are "since you connected" for Status. */
   private liveSince: number | null = null;
+  private workers: boolean | null = null;
   private readonly tickets = new Map<TicketId, Ticket>();
   private readonly leases = new Map<string, LiveLease>();
   private evidence: Evidence[] = [];
@@ -107,16 +118,22 @@ export class ProjectStore {
     }
     this.head = snapshot.head;
     if (this.liveSince === null) this.liveSince = snapshot.head;
+    this.workers = normalizeWorkers((snapshot as { workers?: unknown }).workers);
     this.tickets.clear();
     for (const ticket of snapshot.tickets) this.tickets.set(ticket.id, ticket);
     this.leases.clear();
     for (const lease of snapshot.leases) {
-      const heartbeat = Date.parse(lease.heartbeat);
+      const heartbeat = typeof lease.heartbeat === "string" ? Date.parse(lease.heartbeat) : Number.NaN;
+      const ttlMs =
+        typeof lease.ttl_seconds === "number" && Number.isFinite(lease.ttl_seconds) && lease.ttl_seconds >= 0
+          ? lease.ttl_seconds * 1000
+          : Number.NaN;
+      const expiresAt = heartbeat + ttlMs;
       this.leases.set(lease.id, {
         id: lease.id,
         ticket: lease.ticket,
         holder: lease.holder,
-        expiresAt: heartbeat + lease.ttl_seconds * 1000,
+        expiresAt: Number.isFinite(expiresAt) ? expiresAt : Number.NaN,
       });
     }
     this.evidence = [...(snapshot.evidence ?? [])];
@@ -131,6 +148,7 @@ export class ProjectStore {
   snapshot(): ProjectStoreSnapshot {
     return {
       head: this.head,
+      workers: this.workers,
       tickets: new Map(this.tickets),
       leases: new Map(this.leases),
       evidence: [...this.evidence],
@@ -278,12 +296,18 @@ export class ProjectStore {
         const lease = typeof payload.lease === "string" ? payload.lease : undefined;
         if (!lease || !ticketId) break;
         const existing = this.leases.get(lease);
+        const expiresAt =
+          typeof payload.expires_at === "string"
+            ? Date.parse(payload.expires_at)
+            : payload.expires_at == null
+              ? Date.parse(event.ts)
+              : Number.NaN;
         this.leases.set(lease, {
           id: lease,
           ticket: ticketId,
           holder:
             typeof payload.holder === "string" ? payload.holder : (existing?.holder ?? event.actor),
-          expiresAt: Date.parse(String(payload.expires_at ?? event.ts)),
+          expiresAt: Number.isFinite(expiresAt) ? expiresAt : Number.NaN,
         });
         break;
       }

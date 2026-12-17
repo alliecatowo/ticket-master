@@ -2,6 +2,13 @@
 
 import type { StateSnapshot, Ticket, WireEvent } from "../api/types";
 
+/**
+ * `GET /state` wire snapshot including `tm-server`'s `workers` flag (`routes.rs:get_state`).
+ * Intersected with `{ workers?: boolean }` so fixtures compile identically before and after
+ * `StateSnapshot` declares `workers?: boolean`.
+ */
+export type WireStateSnapshot = StateSnapshot & { workers?: boolean };
+
 export function ticket(overrides: Partial<Ticket> = {}): Ticket {
   return {
     id: "T-1",
@@ -45,9 +52,12 @@ export function event(overrides: Partial<WireEvent>): WireEvent {
   };
 }
 
-export function stateSnapshot(overrides: Partial<StateSnapshot> = {}): StateSnapshot {
-  return {
+export function stateSnapshot(overrides: Partial<WireStateSnapshot> = {}): WireStateSnapshot {
+  const snapshot: WireStateSnapshot = {
     head: 0,
+    // Fail closed: matches `tm-server`'s Rust test fixtures and `--no-workers` so tests never
+    // fabricate a healthy `workers: true` default unless explicitly requested.
+    workers: false,
     tickets: [ticket()],
     leases: [],
     decisions: [],
@@ -57,4 +67,8 @@ export function stateSnapshot(overrides: Partial<StateSnapshot> = {}): StateSnap
     budgets: [],
     ...overrides,
   };
+  if ("workers" in overrides && overrides.workers === undefined) {
+    delete snapshot.workers;
+  }
+  return snapshot;
 }
