@@ -58,11 +58,11 @@ fn ticket_show_exposes_submission_and_evidence_for_human_review() {
         .as_array()
         .expect("evidence list")
         .iter()
-        .find(|item| item["kind"] == "diff")
+        .find(|item| item["kind"] == "review")
         .expect("evidence from the completed run");
     let artifact = evidence["artifact"].as_str().expect("evidence artifact ID");
     assert_eq!(evidence["ticket"], ticket);
-    assert!(evidence["summary"].as_str().unwrap().contains(summary));
+    assert_eq!(evidence["summary"], "submission evidence");
     assert!(submitted["usage"].is_object());
 
     let output = tm(root, home, &["ticket", "show", &ticket]).success();

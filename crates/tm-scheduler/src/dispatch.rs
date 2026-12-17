@@ -484,9 +484,8 @@ async fn report_outcome(
             // The executor already submitted (e.g. via the `ticket.submit` tool); attach any
             // extra evidence this outcome carried instead of re-submitting.
             for artifact in evidence {
-                if let Err(store_err) = store.attach_evidence(
+                if let Err(store_err) = store.attach_executor_evidence_if_missing(
                     ticket,
-                    EvidenceKind::Diff,
                     &artifact,
                     outcome.summary.clone(),
                     holder.clone(),
@@ -771,6 +770,7 @@ mod tests {
         id: String,
         store: Arc<Store>,
         submits_mid_run: bool,
+        patch: Option<&'static str>,
     }
 
     impl SucceedingExecutor {
@@ -779,6 +779,7 @@ mod tests {
                 id: id.to_string(),
                 store,
                 submits_mid_run: false,
+                patch: None,
             })
         }
 
@@ -787,6 +788,7 @@ mod tests {
                 id: id.to_string(),
                 store,
                 submits_mid_run: true,
+                patch: None,
             })
         }
     }
@@ -840,7 +842,7 @@ mod tests {
                 ticket: task.ticket.clone(),
                 summary: "done".to_string(),
                 evidence: vec![artifact],
-                patch: None,
+                patch: self.patch.map(str::to_owned),
                 usage: Spend::default(),
                 decisions: vec![],
                 failure: None,
@@ -1017,6 +1019,61 @@ mod tests {
             TicketState::Submitted,
             "a ticket naming no CommandSucceeds predicate should submit exactly as before"
         );
+    }
+
+    #[tokio::test]
+    async fn post_submit_outcome_preserves_existing_evidence_and_attaches_the_patch() {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::epoch());
+        let (_dir, store) = open_store(clock);
+        let ticket = create_ready_ticket_with_success(&store, vec![]);
+        let executor = Arc::new(SucceedingExecutor {
+            id: "report-exec".to_string(),
+            store: store.clone(),
+            submits_mid_run: true,
+            patch: Some(concat!(
+                "diff --git a/fixture.txt b/fixture.txt\n",
+                "--- a/fixture.txt\n",
+                "+++ b/fixture.txt\n",
+                "@@ -1 +1 @@\n",
+                "-before\n",
+                "+after\n",
+            )),
+        });
+        dispatch_and_wait(store.clone(), &ticket, None, executor).await;
+
+        let view = store.view().expect("view");
+        let evidence: Vec<_> = view
+            .evidence
+            .iter()
+            .filter(|item| item.ticket == ticket)
+            .collect();
+        assert_eq!(evidence.len(), 2);
+        let report = evidence
+            .iter()
+            .find(|item| view.artifacts[&item.artifact].kind == ArtifactKind::Report)
+            .expect("report evidence");
+        assert_eq!(report.kind, EvidenceKind::Review);
+        assert_eq!(report.summary, "submission evidence");
+        let patch = evidence
+            .iter()
+            .find(|item| view.artifacts[&item.artifact].kind == ArtifactKind::Patch)
+            .expect("patch evidence");
+        assert_eq!(patch.kind, EvidenceKind::Diff);
+
+        let events = store
+            .events_for_subject(&ticket.clone().into())
+            .expect("ticket events");
+        for item in [report, patch] {
+            let count = events
+                .iter()
+                .filter_map(|event| event.payload.as_ticket_updated())
+                .filter(|update| {
+                    update.fields["evidence_attached"]["artifact"].as_str()
+                        == Some(item.artifact.as_str())
+                })
+                .count();
+            assert_eq!(count, 1, "attachments for {}", item.artifact);
+        }
     }
 
     fn create_ticket_with_authority(
