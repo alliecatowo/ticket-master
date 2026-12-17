@@ -79,12 +79,26 @@ describe("ProjectStore", () => {
     );
     let act = store.snapshot().activity.get("T-1");
     expect(act?.submission).toBe("did it");
+    expect(act?.submissionSeq).toBe(1);
     expect(act?.pendingApproval?.note).toBe("rm -rf");
     store.apply(event({ seq: 3, kind: "approval.decided", payload: { ticket: "T-1", approved: true } }));
     store.apply(event({ seq: 4, kind: "ticket.escalated", payload: { ticket: "T-1", reason: "out of attempts" } }));
     act = store.snapshot().activity.get("T-1");
     expect(act?.pendingApproval).toBeUndefined();
     expect(act?.escalation?.reason).toBe("out of attempts");
+    expect(act?.submissionSeq).toBe(1);
+  });
+
+  it("advances submissionSeq on newer ticket.submitted events and clears it on replay reset", () => {
+    const store = new ProjectStore();
+    store.seed(snapshot);
+    store.apply(event({ seq: 4, kind: "ticket.submitted", payload: { ticket: "T-1", summary: "candidate A" } }));
+    expect(store.snapshot().activity.get("T-1")?.submissionSeq).toBe(4);
+    store.apply(event({ seq: 9, kind: "ticket.submitted", payload: { ticket: "T-1", summary: "candidate B" } }));
+    expect(store.snapshot().activity.get("T-1")?.submissionSeq).toBe(9);
+    expect(store.snapshot().activity.get("T-1")?.submission).toBe("candidate B");
+    expect(store.seed({ ...snapshot, head: 2 })).toBe("replay");
+    expect(store.snapshot().activity.get("T-1")).toBeUndefined();
   });
 
   it("applies events strictly in increasing seq order and keeps head monotonic", () => {

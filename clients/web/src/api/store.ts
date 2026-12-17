@@ -25,6 +25,8 @@ export interface TicketActivity {
   lastStep?: { text: string; at: string };
   submission?: string;
   submittedAt?: string;
+  /** Event sequence of the latest `ticket.submitted` event (SSE change-detection signal only). */
+  submissionSeq?: number;
   escalation?: { reason: string; at: string };
   cancelReason?: string;
   pendingApproval?: { note: string; at: string };
@@ -187,6 +189,7 @@ export class ProjectStore {
       case "ticket.submitted":
         next.submission = text("summary");
         next.submittedAt = event.ts;
+        next.submissionSeq = event.seq;
         break;
       case "ticket.escalated":
         next.escalation = { reason: text("reason") ?? "", at: event.ts };
