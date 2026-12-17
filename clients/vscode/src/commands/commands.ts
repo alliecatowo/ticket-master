@@ -1,4 +1,4 @@
-import type { TicketmasterClient } from "@ticketmaster/client";
+import type { TicketmasterClient, TransitionCommand, WireEvent } from "@ticketmaster/client";
 import * as vscode from "vscode";
 import type { DecisionCodeLensProvider } from "../codelens/decisionCodeLensProvider";
 import type { LeaseDecorationProvider } from "../leases/leaseDecorationProvider";
@@ -19,8 +19,10 @@ async function refreshAll(deps: CommandDeps): Promise<void> {
   ]);
 }
 
-async function pickTicketId(deps: CommandDeps): Promise<string | undefined> {
-  const tickets = await deps.client.listTickets();
+async function pickTicketId(deps: CommandDeps, submittedOnly = false): Promise<string | undefined> {
+  const tickets = (await deps.client.listTickets()).filter(
+    (ticket) => !submittedOnly || ticket.state === "submitted",
+  );
   const picked = await vscode.window.showQuickPick(
     tickets.map((t) => ({
       label: t.id,
@@ -32,10 +34,88 @@ async function pickTicketId(deps: CommandDeps): Promise<string | undefined> {
   return picked?.label;
 }
 
+async function currentSubmission(client: TicketmasterClient, id: string) {
+  let cursor: number | undefined;
+  let latest: WireEvent<"ticket.submitted"> | undefined;
+  do {
+    const { events, next } = await client.getTicketEvents(id, cursor);
+    for (const event of events) {
+      if (event.kind === "ticket.submitted") {
+        latest = event as WireEvent<"ticket.submitted">;
+      }
+    }
+    if (next !== null && (!Number.isSafeInteger(next) || next <= (cursor ?? 0))) {
+      throw new Error("Ticket history returned an invalid pagination cursor.");
+    }
+    cursor = next ?? undefined;
+  } while (cursor !== undefined);
+  return latest;
+}
+
+async function reviewTicket(deps: CommandDeps, id: string): Promise<void> {
+  const { client } = deps;
+  const ticket = await client.getTicket(id);
+  if (ticket.state !== "submitted") {
+    throw new Error("The ticket is no longer awaiting review.");
+  }
+
+  const submission = await currentSubmission(client, id);
+  if (!submission) {
+    throw new Error("The submission could not be found in the ticket history.");
+  }
+
+  const snapshot = await client.getState();
+  const evidence = snapshot.evidence.filter((item) => item.ticket === id);
+  const document = await vscode.workspace.openTextDocument({
+    language: "plaintext",
+    content: [
+      `${id} — ${ticket.objective}`,
+      "",
+      "Submission summary",
+      submission.payload.summary,
+      "",
+      "Evidence attached to the ticket",
+      ...(evidence.length
+        ? evidence.map((item) => `${item.artifact} (${item.kind}) — ${item.summary}`)
+        : ["No evidence attached."]),
+    ].join("\n"),
+  });
+  await vscode.window.showTextDocument(document, { preview: true });
+
+  const action = await vscode.window.showQuickPick(["Accept", "Send Back"], {
+    placeHolder: `Review ${id}`,
+  });
+  if (!action) return;
+  const sendBack = action === "Send Back";
+  const input = await vscode.window.showInputBox({
+    prompt: sendBack ? "What should the next attempt fix?" : "Acceptance note (optional)",
+    validateInput: (value) => sendBack && !value.trim() ? "Enter a send-back reason." : undefined,
+  });
+  if (input === undefined || (sendBack && !input.trim())) return;
+
+  const latest = await currentSubmission(client, id);
+  if (latest?.seq !== submission.seq || (await client.getTicket(id)).state !== "submitted") {
+    throw new Error("The submission changed. Reopen Review Ticket before deciding.");
+  }
+
+  const actor = `human:${process.env.USER ?? "unknown"}`;
+  const command: TransitionCommand = sendBack
+    ? { reject: { reason: input.trim(), actor } }
+    : { accept: { note: input.trim() || null, actor } };
+  await client.transition(id, command);
+  void vscode.window.showInformationMessage(sendBack ? `Sent back ${id}` : `Accepted ${id}`);
+  try {
+    await refreshAll(deps);
+  } catch (error) {
+    void vscode.window.showWarningMessage(`Review saved for ${id}, but refresh failed: ${String(error)}`);
+  }
+}
+
 export function registerCommands(
   context: vscode.ExtensionContext,
   deps: CommandDeps,
 ): void {
+  const reviewing = new Set<string>();
   context.subscriptions.push(
     vscode.commands.registerCommand("ticketmaster.refresh", () =>
       refreshAll(deps),
@@ -54,6 +134,25 @@ export function registerCommands(
           content: JSON.stringify(ticket, null, 2),
         });
         await vscode.window.showTextDocument(doc, { preview: true });
+      },
+    ),
+
+    vscode.commands.registerCommand(
+      "ticketmaster.reviewTicket",
+      async (ticketId?: string) => {
+        let id = ticketId;
+        try {
+          id ??= await pickTicketId(deps, true);
+          if (!id || reviewing.has(id)) return;
+          reviewing.add(id);
+          try {
+            await reviewTicket(deps, id);
+          } finally {
+            reviewing.delete(id);
+          }
+        } catch (error) {
+          void vscode.window.showErrorMessage(`Could not review ${id ?? "ticket"}: ${String(error)}`);
+        }
       },
     ),
 

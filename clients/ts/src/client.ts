@@ -124,6 +124,11 @@ export class TicketmasterClient {
     return this.request("GET", `/tickets/${encodeURIComponent(id)}`);
   }
 
+  getTicketEvents(id: TicketId, after?: number): Promise<{ events: WireEvent[]; next: number | null }> {
+    const query = after === undefined ? "" : `?after=${after}`;
+    return this.request("GET", `/tickets/${encodeURIComponent(id)}/events${query}`);
+  }
+
   updateTicket(id: TicketId, input: UpdateTicketInput): Promise<Ticket> {
     return this.request("PATCH", `/tickets/${encodeURIComponent(id)}`, input);
   }

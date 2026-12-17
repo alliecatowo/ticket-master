@@ -45,6 +45,10 @@
         "title": "Ticketmaster: Open Ticket"
       },
       {
+        "command": "ticketmaster.reviewTicket",
+        "title": "Ticketmaster: Review Ticket"
+      },
+      {
         "command": "ticketmaster.claimTicket",
         "title": "Ticketmaster: Claim Ticket"
       },

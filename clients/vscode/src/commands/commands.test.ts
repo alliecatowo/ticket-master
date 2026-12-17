@@ -13,6 +13,9 @@ const mocks = vi.hoisted(() => ({
   showQuickPick: vi.fn(),
   showInformationMessage: vi.fn(),
   showWarningMessage: vi.fn(),
+  showErrorMessage: vi.fn(),
+  openTextDocument: vi.fn(),
+  showTextDocument: vi.fn(),
 }));
 
 vi.mock("vscode", () => ({
@@ -22,6 +25,8 @@ vi.mock("vscode", () => ({
     showQuickPick: mocks.showQuickPick,
     showInformationMessage: mocks.showInformationMessage,
     showWarningMessage: mocks.showWarningMessage,
+    showErrorMessage: mocks.showErrorMessage,
+    showTextDocument: mocks.showTextDocument,
     activeTextEditor: undefined,
     terminals: [],
     createTerminal: vi.fn(),
@@ -29,7 +34,7 @@ vi.mock("vscode", () => ({
   workspace: {
     workspaceFolders: undefined,
     asRelativePath: vi.fn((uri: unknown) => String(uri)),
-    openTextDocument: vi.fn(),
+    openTextDocument: mocks.openTextDocument,
   },
 }));
 
@@ -74,6 +79,9 @@ describe("registerCommands", () => {
   beforeEach(() => {
     mocks.registerCommand.mockClear();
     mocks.showInputBox.mockReset();
+    mocks.showQuickPick.mockReset();
+    mocks.showErrorMessage.mockClear();
+    mocks.openTextDocument.mockClear();
   });
 
   it("claimTicket acquires a lease with ttl_seconds and actor (no ttlSeconds)", async () => {
@@ -122,5 +130,88 @@ describe("registerCommands", () => {
       },
     });
     expect(command).not.toHaveProperty("trigger");
+  });
+});
+
+describe("review ticket", () => {
+  function setupReview() {
+    mocks.showInputBox.mockReset();
+    mocks.showQuickPick.mockReset();
+    mocks.showErrorMessage.mockClear();
+    mocks.openTextDocument.mockClear();
+    const client = Object.assign(makeClient(), {
+      getTicket: vi.fn().mockResolvedValue({ state: "submitted", objective: "Add tests" }),
+      getState: vi.fn().mockResolvedValue({ evidence: [
+        { ticket: "T-1", artifact: "A-1", kind: "human_attestation", summary: "Fixture output" },
+        { ticket: "T-2", artifact: "A-2", summary: "Other ticket" },
+      ] }),
+      getTicketEvents: vi.fn(async (_id: string, after?: number) =>
+        after === undefined
+          ? { events: [{ seq: 2, kind: "ticket.submitted", payload: { summary: "Old summary" } }], next: 2 }
+          : { events: [{ seq: 5, kind: "ticket.submitted", payload: { summary: "Current summary" } }], next: null },
+      ),
+    });
+    const deps = makeDeps(client);
+    mocks.registerCommand.mockClear();
+    registerCommands({ subscriptions: [] } as never, deps);
+    const run = () => callbackFor("ticketmaster.reviewTicket")("T-1");
+    return { client, deps, run };
+  }
+
+  it("shows current paginated summary and ticket evidence and accepts with an optional note", async () => {
+    const { client, deps, run } = setupReview();
+    mocks.showQuickPick.mockResolvedValue("Accept");
+    mocks.showInputBox.mockResolvedValue("");
+    await run();
+    const [document] = mocks.openTextDocument.mock.calls[0];
+    expect(document.content).toContain("Current summary");
+    expect(document.content).toContain("A-1 (human_attestation) — Fixture output");
+    expect(document.content).not.toMatch(/Old summary|Other ticket/);
+    expect(client.transition).toHaveBeenCalledWith("T-1", {
+      accept: { note: null, actor: expect.stringMatching(/^human:/) },
+    });
+    expect(deps.treeProvider.refresh).toHaveBeenCalledOnce();
+  });
+
+  it.each([undefined, "  "])("leaves the ticket submitted for send-back input %s", async (input) => {
+    const { client, run } = setupReview();
+    mocks.showQuickPick.mockResolvedValue("Send Back");
+    mocks.showInputBox.mockResolvedValue(input);
+    await run();
+    expect(client.transition).not.toHaveBeenCalled();
+  });
+
+  it("sends back with a trimmed reason and displays server refusal", async () => {
+    const { client, deps, run } = setupReview();
+    mocks.showQuickPick.mockResolvedValue("Send Back");
+    mocks.showInputBox.mockResolvedValue("  Add boundary tests  ");
+    vi.mocked(client.transition).mockRejectedValue(new Error("Only an authorized reviewer can decide"));
+    await run();
+    expect(client.transition).toHaveBeenCalledWith("T-1", {
+      reject: { reason: "Add boundary tests", actor: expect.stringMatching(/^human:/) },
+    });
+    expect(mocks.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining("authorized reviewer"));
+    expect(deps.treeProvider.refresh).not.toHaveBeenCalled();
+  });
+
+  it("stops on a repeated history cursor without sending a transition", async () => {
+    const { client, run } = setupReview();
+    client.getTicketEvents.mockResolvedValue({ events: [], next: 2 });
+    await run();
+    expect(client.getTicketEvents).toHaveBeenCalledTimes(2);
+    expect(client.transition).not.toHaveBeenCalled();
+    expect(mocks.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining("invalid pagination cursor"));
+  });
+
+  it("rejects a superseded review", async () => {
+    const { client, run } = setupReview();
+    mocks.showQuickPick.mockResolvedValue("Accept");
+    mocks.showInputBox.mockResolvedValue("");
+    client.getTicketEvents
+      .mockResolvedValueOnce({ events: [{ seq: 5, kind: "ticket.submitted", payload: { summary: "Review this" } }], next: null })
+      .mockResolvedValueOnce({ events: [{ seq: 8, kind: "ticket.submitted", payload: { summary: "Different attempt" } }], next: null });
+    await run();
+    expect(client.transition).not.toHaveBeenCalled();
+    expect(mocks.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining("submission changed"));
   });
 });

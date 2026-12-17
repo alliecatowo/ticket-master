@@ -68,7 +68,8 @@ by, since they take plain data in and return plain data out.
   `vscode.CodeLensProvider`.
 - **Commands** (`src/commands/commands.ts`, registered in
   `src/extension.ts`): `ticketmaster.openTicket` (quick-pick + JSON
-  preview), `ticketmaster.claimTicket` (acquires a lease as
+  preview), `ticketmaster.reviewTicket` (submitted-ticket review),
+  `ticketmaster.claimTicket` (acquires a lease as
   `human:$USER`), `ticketmaster.submitWithEvidence` (prompts for an
   evidence summary, submits a `HumanAttestation`), `ticketmaster.recordDecision`
   (prompts for subject/decision/reason, tags the active file as an affected
@@ -77,7 +78,7 @@ by, since they take plain data in and return plain data out.
   terminal — this shells out to the `tm` CLI from SPEC.md 15, it does not
   call `tm-server` directly), and `ticketmaster.refresh`.
 - **Activity bar view + `package.json` contributes**: a "Ticketmaster"
-  activity bar container with the milestones tree view, all five commands
+  activity bar container with the milestones tree view, the commands
   above, context-menu wiring (open/claim on tree items, run-on-selection on
   editor selections), and a `ticketmaster.serverUrl` setting.
 - **Tests**: `vitest` unit tests for every pure module —
@@ -85,6 +86,15 @@ by, since they take plain data in and return plain data out.
   `src/leases/leaseDecorations.test.ts`,
   `src/codelens/decisionCodeLens.test.ts` — 30 tests, none of them import
   `vscode` or require a host.
+
+## Review a submitted ticket
+
+Run **Ticketmaster: Review Ticket** from the Command Palette and select a
+submitted ticket. The preview shows the latest submission summary and the
+evidence attached to the ticket. Choose **Accept** and optionally add a note,
+or choose **Send Back** and enter what the next attempt should fix. Cancelling
+a prompt leaves the ticket unchanged. Your decision uses the configured
+server and the extension's existing human actor.
 
 ## What is not built
 
