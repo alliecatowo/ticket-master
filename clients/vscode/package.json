@@ -36,6 +36,10 @@
     },
     "commands": [
       {
+        "command": "ticketmaster.setServerToken",
+        "title": "Ticketmaster: Set Server Token"
+      },
+      {
         "command": "ticketmaster.refresh",
         "title": "Ticketmaster: Refresh",
         "icon": "$(refresh)"
@@ -97,7 +101,7 @@
         "ticketmaster.serverUrl": {
           "type": "string",
           "default": "http://127.0.0.1:4180",
-          "description": "Base URL of the tm-server instance for this project (see SPEC.md section 14)."
+          "description": "HTTPS URL of tm-server, or an HTTP URL on loopback. Include a reverse-proxy path if needed. Reload the window after changing this setting."
         }
       }
     }

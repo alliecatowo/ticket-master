@@ -343,7 +343,7 @@ export interface EventPayloadMap {
   "ticket.lease_expired": { ticket: TicketId; lease: LeaseId };
   "ticket.lease_released": { ticket: TicketId; lease: LeaseId };
   "ticket.delegated": { parent: TicketId; child: TicketId; delegate: ParticipantId };
-  "ticket.submitted": { ticket: TicketId; summary: string };
+  "ticket.submitted": { ticket: TicketId; summary: string; evidence?: ArtifactId[] };
   "ticket.verified": { ticket: TicketId; verifier: TicketId };
   "ticket.verification_failed": { ticket: TicketId; verifier: TicketId; reason: string };
   "ticket.audited": { ticket: TicketId; auditor: TicketId };

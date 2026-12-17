@@ -6,41 +6,22 @@ show when the open file is covered by an active path lease, a CodeLens for
 decisions affecting the open file, and commands to open/claim/submit/record
 against a running `tm-server`.
 
-## Important caveat: `clients/ts/` does not exist yet
+## Connect to Ticketmaster
 
-SPEC.md 18.1 specifies a shared `@ticketmaster/client` package at
-`clients/ts/` — generated types from `tm-server`'s `/schema` endpoint, a
-`TicketmasterClient` with SSE `subscribe()` reconnect semantics, and a pure
-`ProjectStore` materialized view — that both `clients/web/` and this
-extension are supposed to consume, with the explicit rule "nothing else may
-hand-roll `fetch`". That package is not present anywhere in this repository
-(`clients/ts/` doesn't exist), and this task was scoped to only touch
-`clients/vscode/`, so it could not be built as part of this change.
+Set `ticketmaster.serverUrl` to the server URL, including the reverse-proxy
+path if one is in use. The default is
+`http://127.0.0.1:4180`. Use HTTPS for remote servers. Run **Ticketmaster:
+Set Server Token** and enter the bearer token issued by that server. Use the
+same command to replace an expired or rejected token.
 
-To keep the extension honest to that rule as far as possible, every network
-call is centralized in one module, `src/ticketmaster/client.ts`, rather than
-scattered `fetch` calls across the codebase — but it is a hand-written,
-minimal stand-in, not the generated package:
+VS Code stores the token in SecretStorage for that server origin and path. The prompt masks
+the token, and cancelling leaves the existing credential alone. After changing
+the server URL, run **Developer: Reload Window** before connecting. The
+extension uses a separately saved token for the new destination if one exists.
+Server authentication determines the actor for review decisions.
 
-- `src/ticketmaster/types.ts` — hand-written TypeScript types mirroring the
-  Rust structs in SPEC.md sections 2-4 (`Ticket`, `Milestone`, `Decision`,
-  `Lease`, ...), not generated from `tm-server`'s `/schema`.
-- `src/ticketmaster/client.ts` — a small `fetch`-based `TicketmasterClient`
-  covering only the REST calls this extension needs (`GET /state`,
-  `GET /tickets`, `GET /tickets/:id`, `GET /milestones`, `GET /decisions`,
-  `POST /tickets/:id/lease`, `POST /tickets/:id/transition`,
-  `POST /decisions`). **No SSE `subscribe()`, no reconnect/exactly-once
-  guarantee, no `ProjectStore`.** The extension refreshes by re-fetching
-  `/state` on demand (command run, refresh button, editor switch), not by
-  following the live event stream.
-- This client has **not been exercised against a real `tm-server`** — there
-  is no integration test and no `tm-server` was running during this work.
-  It is untested beyond `tsc` type-checking.
-
-When `clients/ts/` lands, delete `src/ticketmaster/{types,client}.ts` and
-have the rest of this extension import `@ticketmaster/client` instead; the
-pure logic modules below don't know or care which client module they're fed
-by, since they take plain data in and return plain data out.
+Network requests go through the shared `@ticketmaster/client` in `clients/ts`.
+The extension refreshes state on demand and on editor events.
 
 ## What is built
 
@@ -93,16 +74,12 @@ Run **Ticketmaster: Review Ticket** from the Command Palette and select a
 submitted ticket. The preview shows the latest submission summary and the
 evidence for that submission. Choose **Accept** and optionally add a note,
 or choose **Send Back** and enter what the next attempt should fix. Cancelling
-a prompt leaves the ticket unchanged. Your decision uses the configured
-server and the extension's existing human actor. If the submission changes
+a prompt leaves the ticket unchanged. Your decision uses your authenticated server identity. If the submission changes
 before your decision reaches the server, reopen **Review Ticket** to review
 the new submission.
 
 ## What is not built
 
-- The generated `@ticketmaster/client` package itself (see caveat above) —
-  this extension has its own narrow, hand-written, unverified-against-a-real-server
-  substitute instead.
 - SSE subscription / live updates. The extension only ever re-fetches
   `/state`; there is no `subscribe(fromSeq)`, no reconnect-with-
   `Last-Event-ID`, no exactly-once delivery guarantee across a drop.

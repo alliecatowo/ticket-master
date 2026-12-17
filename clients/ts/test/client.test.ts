@@ -56,39 +56,42 @@ describe("TicketmasterClient", () => {
     );
   });
 
-  it("builds every REST route relative to baseUrl without a network call", async () => {
-    const seen: string[] = [];
-    const fetchMock = vi.fn(async (url: URL) => {
-      seen.push(url.pathname + url.search);
-      return jsonResponse(200, {});
-    });
-    const client = new TicketmasterClient({
-      baseUrl: "http://127.0.0.1:4173",
-      fetch: fetchMock as unknown as typeof fetch,
-    });
+  it.each(["", "/proxy/ticketmaster"])(
+    "builds REST routes for the server origin and optional path %s",
+    async (prefix) => {
+      const seen: string[] = [];
+      const fetchMock = vi.fn(async (url: URL) => {
+        seen.push(url.pathname + url.search);
+        return jsonResponse(200, {});
+      });
+      const client = new TicketmasterClient({
+        baseUrl: "http://127.0.0.1:4173" + prefix,
+        fetch: fetchMock as unknown as typeof fetch,
+      });
 
-    await client.health();
-    await client.getState();
-    await client.listTickets();
-    await client.getGraph();
-    await client.listDecisions();
-    await client.listMilestones();
-    await client.listArtifacts();
-    await client.getPresence();
-    await client.getMetrics();
+      await client.health();
+      await client.getState();
+      await client.listTickets();
+      await client.getGraph();
+      await client.listDecisions();
+      await client.listMilestones();
+      await client.listArtifacts();
+      await client.getPresence();
+      await client.getMetrics();
 
-    expect(seen).toEqual([
-      "/health",
-      "/state",
-      "/tickets",
-      "/graph",
-      "/decisions",
-      "/milestones",
-      "/artifacts",
-      "/presence",
-      "/metrics",
-    ]);
-  });
+      expect(seen).toEqual([
+        "/health",
+        "/state",
+        "/tickets",
+        "/graph",
+        "/decisions",
+        "/milestones",
+        "/artifacts",
+        "/presence",
+        "/metrics",
+      ].map((path) => prefix + path));
+    },
+  );
 
   it("posts accept transition with note and actor", async () => {
     const fetchMock = vi.fn(async (url: URL, init?: RequestInit) => {
