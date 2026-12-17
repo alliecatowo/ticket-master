@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { isConflictError, type TicketAction } from "../api/client";
 import type { TicketReview, TicketState } from "../api/types";
 import { useTicketmaster } from "../hooks/useTicketmaster";
@@ -296,7 +296,9 @@ export function TicketActions({
     }
   };
 
-  useEffect(() => {
+  // Update the keyboard handler in the same commit as the buttons. A passive effect
+  // leaves the previous submission or loading state active until after paint.
+  useLayoutEffect(() => {
     if (!keys || mode !== null) return;
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;

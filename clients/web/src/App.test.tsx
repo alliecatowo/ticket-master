@@ -1,3 +1,4 @@
+import { act, Profiler } from "react";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -281,6 +282,36 @@ describe("App", () => {
     resolveReview(json(reviews.get("T-2")));
     await waitFor(() => expect(within(card).getByTestId("action-accept")).toBeEnabled());
     expect(within(card).getByTestId("action-reject")).toBeEnabled();
+  });
+
+  it("accepts a review shortcut on the first commit that enables its button", async () => {
+    let resolveReview!: (res: Response) => void;
+    reviewResponse = () => new Promise<Response>((resolve) => {
+      resolveReview = resolve;
+    });
+    let sent = false;
+    function pressOnEnable() {
+      const button = screen.queryByTestId("action-reject");
+      if (sent || !(button instanceof HTMLButtonElement) || button.disabled) return;
+      sent = true;
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "2", cancelable: true }));
+    }
+
+    // Observe the DOM commit before React runs passive effects, without a timing delay.
+    render(
+      <MemoryRouter initialEntries={["/ticket/T-2"]}>
+        <TicketmasterProvider>
+          <Profiler id="review" onRender={pressOnEnable}>
+            <App />
+          </Profiler>
+        </TicketmasterProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("action-reject")).toBeDisabled();
+    await waitFor(() => expect(resolveReview).toBeDefined());
+    await act(async () => resolveReview(json(reviews.get("T-2"))));
+    expect(screen.getByLabelText("What should the next attempt fix?")).toBeInTheDocument();
+    expect(posts).toHaveLength(0);
   });
 
   it("blocks 1/2 keyboard hotkeys on TicketView while /review is loading and enables them once /review resolves", async () => {
