@@ -1,6 +1,32 @@
+import { TicketmasterApiError } from "@ticketmaster/client";
 import * as vscode from "vscode";
 
 const defaultServerUrl = "http://127.0.0.1:4180";
+
+export class MissingServerTokenError extends Error {
+  constructor() {
+    super("Run Ticketmaster: Set Server Token to connect to this server.");
+    this.name = "MissingServerTokenError";
+  }
+}
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function isAuthError(error: unknown): boolean {
+  return (
+    error instanceof MissingServerTokenError ||
+    (error instanceof TicketmasterApiError && error.status === 401)
+  );
+}
+
+export function authErrorMessage(error: unknown): string {
+  if (error instanceof TicketmasterApiError && error.status === 401) {
+    return "Server authentication failed. Run Ticketmaster: Set Server Token to replace the saved token.";
+  }
+  return errorMessage(error);
+}
 
 export function configuredServerDestination(): string {
   const value = vscode.workspace.getConfiguration("ticketmaster").get("serverUrl", defaultServerUrl);
@@ -40,7 +66,7 @@ export function serverCredentials(context: vscode.ExtensionContext, destination:
     const token = await context.secrets.get(key);
     requireCurrentDestination();
     if (!token) {
-      throw new Error("Run Ticketmaster: Set Server Token to connect to this server.");
+      throw new MissingServerTokenError();
     }
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
     headers.set("Authorization", `Bearer ${token}`);

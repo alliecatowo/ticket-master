@@ -19,39 +19,52 @@ interface InputBoxOptionsLike {
 interface HostState {
   configuredUrl: string;
   callbacks: Map<string, (...args: unknown[]) => unknown>;
+  treeProvider: vscode.TreeDataProvider<unknown> | undefined;
   shown: {
     errors: string[];
+    errorActions: string[][];
     warnings: string[];
+    warningActions: string[][];
     infos: string[];
     documents: ShownDocument[];
   };
   inputPrompts: InputBoxOptionsLike[];
   refreshes: number;
-  onQuickPick: (items: unknown, options?: unknown) => Promise<string | undefined>;
+  onQuickPick: (items: unknown, options?: unknown) => Promise<unknown>;
   onInputBox: (options?: InputBoxOptionsLike) => Promise<string | undefined>;
+  onErrorMessage: (message: string, items: string[]) => Promise<string | undefined>;
+  onWarningMessage: (message: string, items: string[]) => Promise<string | undefined>;
 }
 
 const host = vi.hoisted((): HostState => ({
   configuredUrl: "http://127.0.0.1:4180",
   callbacks: new Map(),
-  shown: { errors: [], warnings: [], infos: [], documents: [] },
+  treeProvider: undefined,
+  shown: { errors: [], errorActions: [], warnings: [], warningActions: [], infos: [], documents: [] },
   inputPrompts: [],
   refreshes: 0,
   onQuickPick: async () => undefined,
   onInputBox: async () => undefined,
+  onErrorMessage: async () => undefined,
+  onWarningMessage: async () => undefined,
 }));
 
 function resetHost(configuredUrl: string): void {
   host.configuredUrl = configuredUrl;
   host.callbacks.clear();
+  host.treeProvider = undefined;
   host.shown.errors = [];
+  host.shown.errorActions = [];
   host.shown.warnings = [];
+  host.shown.warningActions = [];
   host.shown.infos = [];
   host.shown.documents = [];
   host.inputPrompts = [];
   host.refreshes = 0;
   host.onQuickPick = async () => undefined;
   host.onInputBox = async () => undefined;
+  host.onErrorMessage = async () => undefined;
+  host.onWarningMessage = async () => undefined;
 }
 
 const disposable = () => ({ dispose() {} });
@@ -78,7 +91,10 @@ vi.mock("vscode", () => ({
     activeTextEditor: undefined,
     terminals: [],
     createTerminal: vi.fn(),
-    createTreeView: disposable,
+    createTreeView: (_viewId: string, options?: { treeDataProvider?: vscode.TreeDataProvider<unknown> }) => {
+      host.treeProvider = options?.treeDataProvider;
+      return disposable();
+    },
     createTextEditorDecorationType: disposable,
     onDidChangeActiveTextEditor: disposable,
     showTextDocument: async (doc: ShownDocument) => {
@@ -92,11 +108,15 @@ vi.mock("vscode", () => ({
       }
       return host.onInputBox(options);
     },
-    showErrorMessage: (message: string) => {
+    showErrorMessage: async (message: string, ...items: string[]) => {
       host.shown.errors.push(message);
+      host.shown.errorActions.push(items);
+      return host.onErrorMessage(message, items);
     },
-    showWarningMessage: (message: string) => {
+    showWarningMessage: async (message: string, ...items: string[]) => {
       host.shown.warnings.push(message);
+      host.shown.warningActions.push(items);
+      return host.onWarningMessage(message, items);
     },
     showInformationMessage: (message: string) => {
       host.shown.infos.push(message);
@@ -111,7 +131,12 @@ vi.mock("vscode", () => ({
       host.refreshes += 1;
     }
   },
-  TreeItem: class {},
+  TreeItem: class {
+    constructor(
+      public readonly label: string,
+      public readonly collapsibleState?: number,
+    ) {}
+  },
   ThemeIcon: class {
     constructor(public readonly id: string) {}
   },
@@ -276,6 +301,26 @@ async function startLoopbackServer(prefix: string, validToken: string): Promise<
         extraEvidence: [],
       },
     ],
+    [
+      "T-5",
+      {
+        ticket: { ...makeTicketRecord("T-5", "Ready work ticket"), state: "ready" },
+        submission: null,
+        extraEvidence: [],
+      },
+    ],
+    [
+      "T-6",
+      {
+        ticket: makeTicketRecord("T-6", "Legacy empty-evidence submission"),
+        submission: {
+          seq: 15,
+          summary: "Historical submission without explicit evidence",
+          evidence: [],
+        },
+        extraEvidence: [makeEvidence("T-6", "A-106", "review", "submission evidence")],
+      },
+    ],
   ]);
 
   const httpServer = http.createServer(async (req, res) => {
@@ -325,6 +370,11 @@ async function startLoopbackServer(prefix: string, validToken: string): Promise<
         evidence: allEvidence,
         budgets: [],
       });
+      return;
+    }
+
+    if (method === "GET" && apiPath === "/tickets") {
+      respond(200, [...tickets.values()].map((entry) => entry.ticket));
       return;
     }
 
@@ -730,6 +780,129 @@ describe.each(["", "/proxy/ticketmaster"])("extension activation (prefix %j)", (
       expect(server.tickets.get(ticketId)?.submission?.seq).toBe(replacementSeq);
     }
 
+    expect(server.outOfPrefixRequests).toHaveLength(0);
+    assertNoTokenLeakage();
+  });
+
+  it("recovers via Set Server Token action buttons on missing-token warning and 401 review failure", async () => {
+    host.onWarningMessage = async (_message, items) => {
+      expect(items).toContain("Set Server Token");
+      return "Set Server Token";
+    };
+    host.onInputBox = async () => validToken;
+
+    activate(context);
+    await waitFor(
+      () =>
+        inFlightFetches === 0 &&
+        server.requests.some((req) => req.status === 200 && req.pathname === `${prefix}/state`) &&
+        host.refreshes >= 2,
+      "recovery from missing-token warning button",
+    );
+
+    expect(host.inputPrompts.at(-1)?.password).toBe(true);
+    expect(secrets.get(`ticketmaster.serverToken:${server.baseUrl}`)).toBe(validToken);
+
+    // Replace stored token with an expired/wrong token and hit 401 in reviewTicket.
+    secrets.set(`ticketmaster.serverToken:${server.baseUrl}`, wrongToken);
+    host.onWarningMessage = async () => undefined;
+    host.onErrorMessage = async (message, items) => {
+      expect(message).toContain("Server authentication failed");
+      expect(items).toContain("Set Server Token");
+      return "Set Server Token";
+    };
+    host.onInputBox = async () => validToken;
+
+    const transitionsBefore = server.requests.filter((req) => req.pathname.endsWith("/transition")).length;
+    await runCommand("reviewTicket", "T-1");
+    await waitFor(() => inFlightFetches === 0, "quiescent after 401 recovery");
+
+    expect(secrets.get(`ticketmaster.serverToken:${server.baseUrl}`)).toBe(validToken);
+    expect(server.requests.filter((req) => req.pathname.endsWith("/transition"))).toHaveLength(transitionsBefore);
+    expect(server.outOfPrefixRequests).toHaveLength(0);
+    assertNoTokenLeakage();
+  });
+
+  it("supports tree context-menu TicketNodes, Command Palette review picking, legacy empty evidence, and 409 Reopen recovery", async () => {
+    secrets.set(`ticketmaster.serverToken:${server.baseUrl}`, validToken);
+    host.configuredUrl = server.baseUrl;
+    activate(context);
+    await waitFor(
+      () => inFlightFetches === 0 && server.requests.length >= 3 && host.refreshes >= 2,
+      "initial authenticated /state requests",
+    );
+
+    // Verify tree context values and TicketNode invocation for openTicket and reviewTicket.
+    expect(host.treeProvider).toBeDefined();
+    const roots = (await host.treeProvider!.getChildren()) as Array<{ kind: string; children: Array<{ kind: string; id: string }> }>;
+    const unassigned = roots.find((n) => n.kind === "unassigned-group");
+    expect(unassigned).toBeDefined();
+    const readyNode = unassigned!.children.find((c) => c.id === "T-5")!;
+    const submittedNode = unassigned!.children.find((c) => c.id === "T-6")!;
+    expect((await host.treeProvider!.getTreeItem(readyNode)).contextValue).toBe("ticket");
+    expect((await host.treeProvider!.getTreeItem(submittedNode)).contextValue).toBe("ticket.submitted");
+
+    await runCommand("openTicket", readyNode);
+    expect(JSON.parse(host.shown.documents.at(-1)?.content ?? "{}").id).toBe("T-5");
+
+    // Command Palette reviewTicket() with no arg filters QuickPick strictly to submitted tickets.
+    let quickPickCall = 0;
+    host.onQuickPick = async (items) => {
+      quickPickCall += 1;
+      if (quickPickCall === 1) {
+        const list = items as Array<{ label: string; description: string }>;
+        expect(list.map((i) => i.label)).not.toContain("T-5");
+        expect(list.map((i) => i.label)).toContain("T-6");
+        return list.find((i) => i.label === "T-6");
+      }
+      return "Accept";
+    };
+    host.onInputBox = async () => "";
+    await runCommand("reviewTicket");
+    const legacyPreview = host.shown.documents.at(-1)?.content ?? "";
+    expect(legacyPreview).toContain("Historical submission without explicit evidence");
+    expect(legacyPreview).toContain("No evidence attached.");
+    expect(legacyPreview).not.toContain("A-106");
+    expect(server.tickets.get("T-6")?.ticket.state).toBe("closed");
+
+    // Tree context-menu reviewTicket(TicketNode) + 409 conflict -> click "Reopen Review Ticket".
+    const staleNode = unassigned!.children.find((c) => c.id === "T-3")!;
+    let replacementSeq = 0;
+    let promptStep = 0;
+    host.onQuickPick = async () => {
+      promptStep += 1;
+      return promptStep === 1 ? "Accept" : "Send Back";
+    };
+    host.onInputBox = async () => {
+      if (promptStep === 1) {
+        replacementSeq = server.resubmit("T-3", "Fresh candidate after conflict");
+        return "";
+      }
+      expect(host.shown.documents.at(-1)?.content).toContain("Fresh candidate after conflict");
+      return "Reviewed fresh candidate";
+    };
+    host.onErrorMessage = async (_message, items) => {
+      expect(items).toContain("Reopen Review Ticket");
+      return "Reopen Review Ticket";
+    };
+
+    await runCommand("reviewTicket", staleNode);
+    await waitFor(() => inFlightFetches === 0, "quiescent after reopen recovery");
+
+    const t3Transitions = server.requests.filter(
+      (req) => req.pathname === `${prefix}/tickets/T-3/transition`,
+    );
+    expect(t3Transitions).toHaveLength(2);
+    expect(t3Transitions[0].status).toBe(409);
+    expect(t3Transitions[1].status).toBe(200);
+    expect(t3Transitions[1].body).toEqual({
+      reject: {
+        reason: "Reviewed fresh candidate",
+        actor: expect.stringMatching(/^human:/),
+        expected_submission_seq: replacementSeq,
+      },
+    });
+    expect(server.tickets.get("T-3")?.ticket.state).toBe("ready");
     expect(server.outOfPrefixRequests).toHaveLength(0);
     assertNoTokenLeakage();
   });

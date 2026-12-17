@@ -61,8 +61,9 @@ The extension refreshes state on demand and on editor events.
   directly), and `ticketmaster.refresh`.
 - **Activity bar view + `package.json` contributes**: a "Ticketmaster"
   activity bar container with the milestones tree view, the commands
-  above, context-menu wiring (open/claim on tree items, run-on-selection on
-  editor selections), and a `ticketmaster.serverUrl` setting.
+  above, context-menu wiring (open/review/claim on tree items,
+  run-on-selection on editor selections), and a `ticketmaster.serverUrl`
+  setting.
 - **Tests**:
   - `vitest` unit suites for pure-logic modules: `src/shared/glob.test.ts`,
     `src/tree/treeModel.test.ts`, `src/leases/leaseDecorations.test.ts`, and
@@ -80,13 +81,17 @@ The extension refreshes state on demand and on editor events.
 
 ## Review a submitted ticket
 
-Run **Ticketmaster: Review Ticket** from the Command Palette and select a
-submitted ticket. The preview shows the latest submission summary and the
-evidence for that submission. Choose **Accept** and optionally add a note,
-or choose **Send Back** and enter what the next attempt should fix. Cancelling
-a prompt leaves the ticket unchanged. Your decision uses your authenticated server identity. If the submission changes
-before your decision reaches the server, reopen **Review Ticket** to review
-the new submission.
+Run **Ticketmaster: Review Ticket** from the Command Palette (or right-click a
+`SUBMITTED` ticket in the Milestones view) and select a submitted ticket. The
+preview shows the latest submission summary and the evidence for that
+submission. Choose **Accept** and optionally add a note, or choose **Send
+Back** and enter what the next attempt should fix. Cancelling a prompt leaves
+the ticket unchanged. Your decision uses your authenticated server identity. If
+the submission changes before your decision reaches the server (`409
+Conflict`), the error notification offers **Reopen Review Ticket** to load the
+new submission without replaying your stale decision. Missing or rejected
+(`401`) tokens surface a **Set Server Token** action directly on the
+notification.
 
 ## What is not built
 
@@ -109,9 +114,6 @@ the new submission.
   unverified.
 - A `.vscodeignore` / packaging (`vsce package`) step, an icon, a
   changelog, or marketplace metadata.
-- Error handling beyond activation warnings, credential errors, and review
-  command errors; other commands still let failures propagate as unhandled
-  rejections.
 
 ## Layout
 
@@ -133,28 +135,59 @@ test/
   live-activation-fixture.mjs  live real-server fixture against built out/extension.js + tm serve
 ```
 
-## Building and testing
+## Local acceptance path
+
+Run the full automated local acceptance checks from the repository root (reusing
+a built `tm` binary via `TM_BIN`, or defaulting to `target/debug/tm`):
 
 ```bash
-# Type-check and bundle out/extension.js
-pnpm run build
+# 1. Build the shared TypeScript client and bundle clients/vscode/out/extension.js
+pnpm -C clients/ts build
+pnpm -C clients/vscode build
 
-# Run Vitest unit + loopback activation tests (uses mocked vscode / SecretStorage)
-pnpm test
+# 2. Run Vitest pure-logic, mocked-command, and real loopback HTTP activation tests
+pnpm -C clients/vscode test
 
-# Run the live activation fixture against a real `tm serve` binary
-# (requires `out/extension.js` from `pnpm run build` and `target/debug/tm`,
-# or set TM_BIN=/path/to/tm)
-pnpm run test:live
+# 3. Run the live end-to-end fixture against a real `tm serve` binary
+TM_BIN=/path/to/tm pnpm -C clients/vscode run test:live
 ```
 
-`pnpm run test:live` creates a disposable temporary git/Ticketmaster repo,
-starts `tm serve --no-workers --token-file` with an isolated `HOME` and `0600`
-token file, and verifies the built `out/extension.js` bundle over both direct
-loopback and an in-process `/isolated/ticketmaster` reverse proxy (missing
-token, masked cancel, `401` recovery, origin and sibling-prefix isolation,
-adjacent-evidence exclusion, Accept/Send Back, stale `409` conflict without
-replay, zero token leakage, and final `tm --json ticket show` states).
+`pnpm -C clients/vscode run test:live` creates a disposable temporary
+git/Ticketmaster repo, starts `tm serve --no-workers --token-file` with an
+isolated `HOME` and `0600` token file, and verifies the built
+`out/extension.js` bundle over both direct loopback and an in-process
+`/isolated/ticketmaster` reverse proxy (missing-token and `401` recovery via
+**Set Server Token**, masked cancel, origin and sibling-prefix isolation,
+tree-view `TicketNode` context-menu invocation, Command Palette submitted-only
+picker, adjacent non-submitted evidence exclusion, Accept/Send Back, stale
+`409` conflict both dismissed without replay and reopened via **Reopen Review
+Ticket**, zero token leakage, and final `tm --json ticket show` states).
 
-Native Electron VS Code extension host and OS keychain-backed `SecretStorage`
-acceptance remain separate and unverified by these automated Node tests.
+### Scope boundary and pending native extension host requirements
+
+Both `pnpm -C clients/vscode test` and `pnpm -C clients/vscode run test:live`
+run the real `activate()` entrypoint / bundled `out/extension.js` over real
+loopback HTTP (and a real `tm serve` binary in `test:live`), but they execute
+in plain Node behind a synthetic in-memory `"vscode"` + `SecretStorage` shim.
+They do **not** prove native Electron VS Code host integration.
+
+Genuine native extension host acceptance still requires:
+
+- **Extension host test runner & entrypoint**: add a compiled Mocha/extension-host
+  test entrypoint invoked via `@vscode/test-cli` / `@vscode/test-electron` or
+  `code --extensionDevelopmentPath=<dir> --extensionTestsPath=<runner> --user-data-dir=<tmp> --extensions-dir=<tmp> --disable-extensions`
+  (neither `@vscode/test-cli` nor `@vscode/test-electron` is currently
+  installed in `clients/vscode/package.json`).
+- **Offscreen or dedicated GUI display slot**: Electron VS Code requires a live
+  window server (`xvfb-run -a` on headless Linux CI, or a dedicated idle macOS
+  Aqua GUI desktop session, since macOS has no `xvfb-run` and launching `code`
+  opens a desktop window).
+- **Real `SecretStorage` / OS keychain policy**: verify macOS Keychain
+  (`safeStorage`) or unlocked Linux `libsecret`/`gnome-keyring` persistence
+  explicitly rather than relying solely on `--password-store=basic` (plaintext
+  fallback does not exercise OS keychain integration).
+- **Real VS Code UI & contribution wiring**: verify actual `vscode.window`
+  QuickPick / password-masked InputBox / notification action buttons,
+  `view/item/context` `when`-clause rendering for `ticket` vs
+  `ticket.submitted`, `TextEditorDecorationType`, and `CodeLensProvider`
+  inside the live VS Code UI host.
