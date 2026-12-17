@@ -137,7 +137,9 @@ export function TicketActions({
   const [error, setError] = useState<string | null>(null);
   const [conflict, setConflict] = useState<string | null>(null);
   const [draftNotice, setDraftNotice] = useState<string | null>(null);
-  const field = useRef<HTMLTextAreaElement>(null);
+  const field = useRef<HTMLTextAreaElement & HTMLInputElement>(null);
+  const cancelTrigger = useRef<HTMLButtonElement>(null);
+  const restoreCancelFocus = useRef(false);
 
   // Reset synchronously on ticket switch or real state/submission replacement (never in a mount
   // effect, which would race user clicks arriving before passive effects flush). While pinned on
@@ -200,8 +202,17 @@ export function TicketActions({
   const refreshExplicit = onExplicitRefresh ?? onRefreshReview;
 
   useEffect(() => {
-    if (mode && mode !== "cancel") field.current?.focus();
+    if (mode) field.current?.focus();
+    else if (restoreCancelFocus.current) {
+      restoreCancelFocus.current = false;
+      cancelTrigger.current?.focus();
+    }
   }, [mode]);
+
+  const closeCancel = () => {
+    restoreCancelFocus.current = true;
+    closeForm();
+  };
 
   const closeForm = () => {
     setMode(null);
@@ -386,9 +397,19 @@ export function TicketActions({
           to Completed as stopped.
         </p>
         <input
+          ref={field}
           className="field"
           value={text}
           onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing && pending === null && !refreshing) {
+              e.preventDefault();
+              void run("cancel");
+            } else if (e.key === "Escape" && pending === null && !refreshing) {
+              e.preventDefault();
+              closeCancel();
+            }
+          }}
           placeholder="Reason (optional)"
           aria-label="Reason for cancelling"
         />
@@ -401,7 +422,7 @@ export function TicketActions({
           >
             {pending === "cancel" ? "Cancelling…" : `Cancel ${overview.id}`}
           </button>
-          <button type="button" className="btn btn--ghost" onClick={closeForm} disabled={pending !== null}>
+          <button type="button" className="btn btn--ghost" onClick={closeCancel} disabled={pending !== null}>
             Keep it
           </button>
         </div>
@@ -499,6 +520,7 @@ export function TicketActions({
           {cancellable && (
             <button
               type="button"
+              ref={cancelTrigger}
               className="btn btn--ghost btn--push"
               onClick={() => {
                 setMode("cancel");
