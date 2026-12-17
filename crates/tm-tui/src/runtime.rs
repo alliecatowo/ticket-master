@@ -354,10 +354,19 @@ impl Runtime {
                     break;
                 }
 
-                // Resumed from a suspend: the alt-screen contents are undefined now, so drop
-                // ratatui's diff buffer and repaint everything from scratch.
+                // Resumed from a suspend: the alt-screen contents are undefined now, so clear the
+                // screen and reset ratatui's diff buffer to repaint everything from scratch.
+                //
+                // Do NOT call `Terminal::clear()` here: ratatui's `clear()` queries the cursor
+                // position (`\x1b[6n`) via `backend.get_cursor_position()`, which contends with
+                // `EventStream`'s background stdin reader thread and times out with "The cursor
+                // position could not be read". `Terminal::resize` on our fullscreen viewport
+                // queries size via ioctl (no stdin read), clears the screen (`ClearType::All`),
+                // resets the back buffer, and also picks up any terminal resize that happened while
+                // suspended.
                 _ = self.resume.notified() => {
-                    self.terminal.clear()?;
+                    let area = self.terminal.size()?.into();
+                    self.terminal.resize(area)?;
                     needs_redraw = true;
                 }
 

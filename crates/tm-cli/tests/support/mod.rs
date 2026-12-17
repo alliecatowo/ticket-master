@@ -153,12 +153,35 @@ impl Pty {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    /// The OS process id of the child spawned inside this PTY, if available.
+    #[allow(dead_code)]
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
     /// Whether the terminal is currently showing the alternate screen (a TUI is up). After a
     /// clean exit this must be false: the TUI restored the shell's own screen.
     #[allow(dead_code)]
     pub fn alternate_screen(&mut self) -> bool {
         let _ = self.screen();
         self.parser.screen().alternate_screen()
+    }
+
+    /// Whether bracketed paste mode is currently active on the PTY screen.
+    #[allow(dead_code)]
+    pub fn bracketed_paste(&mut self) -> bool {
+        let _ = self.screen();
+        self.parser.screen().bracketed_paste()
+    }
+
+    /// Whether mouse capture protocol is currently active on the PTY screen.
+    #[allow(dead_code)]
+    pub fn mouse_capture(&mut self) -> bool {
+        let _ = self.screen();
+        !matches!(
+            self.parser.screen().mouse_protocol_mode(),
+            vt100::MouseProtocolMode::None
+        )
     }
 
     /// Wait until the child has written nothing new for `quiet`, bounded by `timeout` — for
