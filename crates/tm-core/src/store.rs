@@ -2727,7 +2727,8 @@ impl Store {
         Ok(())
     }
 
-    /// The full project view, assembled from materialized state.
+    /// The full project view, assembled from materialized state within a single SQLite read
+    /// transaction.
     ///
     /// Applies the on-disk artifact read fallback: an [`ArtifactStorage::OnDisk`] path recorded
     /// at write time that no longer exists (e.g. because the state directory was copied
@@ -2735,27 +2736,37 @@ impl Store {
     /// `<state_dir>/artifacts/<hash>` before being handed back. This never rewrites what was
     /// persisted to the event log or the `artifacts` table — see this module's top-level note.
     pub fn view(&self) -> tm_types::Result<ProjectView> {
-        let conn = tm_events::schema::open_read_connection(self.log.path())?;
-        self.read_resolved_view(&conn)
+        self.view_with_head().map(|(view, _)| view)
     }
 
-    /// Read the projected state and the event prefix it includes. Both the projection and the
-    /// event head are read from the same SQLite snapshot before reading the immutable prefix.
-    pub fn view_with_events(&self) -> tm_types::Result<(ProjectView, Vec<Event>)> {
+    /// Read the projected state and the event log head from the same SQLite WAL read transaction.
+    ///
+    /// Reading all projection tables and `MAX(seq)` inside one deferred read transaction pins a
+    /// single WAL read mark so the returned [`ProjectView`] and event head always correspond to
+    /// the exact same committed transaction boundary. On-disk artifact fallback resolution runs
+    /// after the transaction closes so filesystem checks never extend the WAL read snapshot.
+    pub fn view_with_head(&self) -> tm_types::Result<(ProjectView, u64)> {
         let conn = tm_events::schema::open_read_connection(self.log.path())?;
         let tx = conn.unchecked_transaction().map_err(storage_err)?;
-        let view = self.read_resolved_view(&tx)?;
+        let mut view = Self::read_view(&tx)?;
         let head: i64 = tx
             .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
                 row.get(0)
             })
             .map_err(storage_err)?;
         tx.commit().map_err(storage_err)?;
-        Ok((view, self.log.read_range(1, head as u64)?))
+        self.resolve_artifact_paths(&mut view);
+        Ok((view, u64::try_from(head).unwrap_or(0)))
     }
 
-    fn read_resolved_view(&self, conn: &Connection) -> tm_types::Result<ProjectView> {
-        let mut view = Self::read_view(conn)?;
+    /// Read the projected state and the event prefix it includes. Both the projection and the
+    /// event head are read from the same SQLite snapshot before reading the immutable prefix.
+    pub fn view_with_events(&self) -> tm_types::Result<(ProjectView, Vec<Event>)> {
+        let (view, head) = self.view_with_head()?;
+        Ok((view, self.log.read_range(1, head)?))
+    }
+
+    fn resolve_artifact_paths(&self, view: &mut ProjectView) {
         for artifact in view.artifacts.values_mut() {
             if let ArtifactStorage::OnDisk(path) = &artifact.storage {
                 if !path.exists() {
@@ -2765,7 +2776,6 @@ impl Store {
                 }
             }
         }
-        Ok(view)
     }
 
     /// The narrow view `tm-scheduler` needs.
@@ -7107,5 +7117,195 @@ mod tests {
                 .any(|e| e.kind == tm_events::EventKind::ClassifyDecided),
             "a decider error must not produce a classify.decided event"
         );
+    }
+
+    #[test]
+    fn view_with_head_is_consistent_under_concurrent_writer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const ROUNDS: u64 = 25;
+        const FINAL_HEAD: u64 = ROUNDS * 5;
+
+        fn assert_consistent_snapshot(view: &ProjectView, head: u64) {
+            assert!(head <= FINAL_HEAD, "unexpected head {head} > {FINAL_HEAD}");
+            let q = head / 5;
+            let r = head % 5;
+            assert_ne!(
+                r, 1,
+                "head {head} must never land between create_ticket's two events in one tx"
+            );
+
+            let (exp_tickets, exp_artifacts, exp_evidence) = match r {
+                0 => (q, q, q),
+                2 => (q + 1, q, q),
+                3 => (q + 1, q + 1, q),
+                4 => (q + 1, q + 1, q + 1),
+                _ => unreachable!("r == 1 checked above"),
+            };
+
+            assert_eq!(
+                view.tickets.len() as u64,
+                exp_tickets,
+                "tickets.len() torn at head {head}"
+            );
+            assert_eq!(
+                view.artifacts.len() as u64,
+                exp_artifacts,
+                "artifacts.len() torn at head {head}"
+            );
+            assert_eq!(
+                view.evidence.len() as u64,
+                exp_evidence,
+                "evidence.len() torn at head {head}"
+            );
+
+            for j in 1..=q {
+                let tid = TicketId::new(format!("T-{j}")).expect("ticket id");
+                let ticket = view
+                    .tickets
+                    .get(&tid)
+                    .unwrap_or_else(|| panic!("missing {tid} at head {head}"));
+                assert_eq!(
+                    ticket.priority,
+                    (10 * j) as i32,
+                    "completed round ticket {tid} priority mismatch at head {head}"
+                );
+            }
+            if r >= 2 {
+                let k = q + 1;
+                let tid = TicketId::new(format!("T-{k}")).expect("ticket id");
+                let ticket = view
+                    .tickets
+                    .get(&tid)
+                    .unwrap_or_else(|| panic!("missing in-progress {tid} at head {head}"));
+                assert_eq!(
+                    ticket.priority, k as i32,
+                    "in-progress ticket {tid} priority mismatch at head {head}"
+                );
+            }
+
+            for ev in &view.evidence {
+                assert!(
+                    view.tickets.contains_key(&ev.ticket),
+                    "dangling evidence ticket {} at head {head}",
+                    ev.ticket
+                );
+                assert!(
+                    view.artifacts.contains_key(&ev.artifact),
+                    "dangling evidence artifact {} at head {head}",
+                    ev.artifact
+                );
+            }
+            for j in 1..=exp_evidence {
+                let tid = TicketId::new(format!("T-{j}")).expect("ticket id");
+                let expected_summary = format!("ev-{j}");
+                assert!(
+                    view.evidence
+                        .iter()
+                        .any(|ev| ev.ticket == tid && ev.summary == expected_summary),
+                    "missing evidence {expected_summary} for {tid} at head {head}"
+                );
+            }
+            if r == 2 || r == 3 {
+                let k = q + 1;
+                let tid = TicketId::new(format!("T-{k}")).expect("ticket id");
+                assert!(
+                    !view.evidence.iter().any(|ev| ev.ticket == tid),
+                    "unexpected premature evidence for {tid} at head {head}"
+                );
+            }
+        }
+
+        let (_dir, store) = open_store();
+        let store = Arc::new(store);
+
+        // Empty store: head == 0 and view_with_events returns an empty event vec.
+        let (empty_view, empty_head) = store.view_with_head().expect("empty view_with_head");
+        assert_eq!(empty_head, 0);
+        assert_consistent_snapshot(&empty_view, empty_head);
+        let (ev_view, evs) = store.view_with_events().expect("empty view_with_events");
+        assert!(ev_view.tickets.is_empty());
+        assert!(evs.is_empty());
+
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_store = Arc::clone(&store);
+        let writer_done = Arc::clone(&done);
+
+        let writer = std::thread::spawn(move || {
+            for k in 1..=ROUNDS {
+                let create_events = writer_store
+                    .create_ticket(
+                        TicketKind::Work,
+                        format!("round-{k}"),
+                        None,
+                        None,
+                        Authority::root(),
+                        vec![],
+                        executor(),
+                        vec![],
+                        vec![],
+                        VerificationPolicy::None,
+                        Budget::unlimited(),
+                        retry(),
+                        k as i32,
+                        actor(),
+                    )
+                    .expect("create_ticket");
+                assert_eq!(create_events.len(), 2);
+                let tid = TicketId::new(create_events[0].subject.as_str()).expect("ticket id");
+                assert_eq!(tid.as_str(), format!("T-{k}"));
+
+                let art_events = writer_store
+                    .store_artifact(
+                        ArtifactKind::Report,
+                        "text/plain".into(),
+                        format!("artifact-{k}").into_bytes(),
+                        serde_json::json!({ "round": k }),
+                        Some(tid.clone()),
+                        actor(),
+                    )
+                    .expect("store_artifact");
+                assert_eq!(art_events.len(), 1);
+                let art_id = ArtifactId::new(art_events[0].subject.as_str()).expect("artifact id");
+
+                let ev_events = writer_store
+                    .attach_evidence(
+                        &tid,
+                        EvidenceKind::Review,
+                        &art_id,
+                        format!("ev-{k}"),
+                        actor(),
+                    )
+                    .expect("attach_evidence");
+                assert_eq!(ev_events.len(), 1);
+
+                let upd_events = writer_store
+                    .update_ticket(
+                        &tid,
+                        serde_json::json!({ "priority": (10 * k) as i32 }),
+                        actor(),
+                    )
+                    .expect("update_ticket");
+                assert_eq!(upd_events.len(), 1);
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+
+        let mut reads = 0usize;
+        while !done.load(Ordering::Acquire) {
+            let (view, head) = store.view_with_head().expect("concurrent view_with_head");
+            assert_consistent_snapshot(&view, head);
+            reads += 1;
+        }
+        writer.join().expect("writer thread");
+        assert!(reads > 0, "expected concurrent view_with_head reads");
+
+        let (final_view, final_head) = store.view_with_head().expect("final view_with_head");
+        assert_eq!(final_head, FINAL_HEAD);
+        assert_consistent_snapshot(&final_view, final_head);
+
+        let (events_view, all_events) = store.view_with_events().expect("final view_with_events");
+        assert_eq!(all_events.len() as u64, FINAL_HEAD);
+        assert_consistent_snapshot(&events_view, FINAL_HEAD);
     }
 }
