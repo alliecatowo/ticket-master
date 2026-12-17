@@ -478,6 +478,62 @@ describe("buildStatusSummary", () => {
     expect(disabled.workers.tone).toBe("muted");
     expect(disabled.workers.serverWorkers).toBe(false);
   });
+
+  it("ignores leftover lease rows on submitted or non-execution tickets so --no-workers does not falsely report external_working or lapsed", () => {
+    // Real `Store::submit` transitions `running -> submitted` without deleting the lease row in
+    // SQLite (`crates/tm-core/src/materialize.rs`), so `GET /state` returns prior lease rows for
+    // `submitted` tickets. Neither an unexpired nor an expired submitted-ticket lease means a
+    // worker is currently running or lapsed.
+    const submittedUnexpired = buildStatusSummary({
+      store: seededStore({
+        workers: false,
+        tickets: [
+          ticket({ id: "T-1", state: "ready" }),
+          ticket({ id: "T-2", state: "submitted" }),
+        ],
+        leases: [
+          makeLease({
+            id: "L-sub-fresh",
+            ticket: "T-2",
+            holder: "human:operator",
+            heartbeat: "2026-01-01T00:59:00Z",
+            ttl_seconds: 600,
+          }),
+        ],
+      }),
+      status: "live",
+      loaded: true,
+      now: NOW,
+    });
+    expect(submittedUnexpired.workers.state).toBe("disabled");
+    expect(submittedUnexpired.workers.tone).toBe("warn");
+    expect(submittedUnexpired.workers.activeLeases).toEqual([]);
+    expect(submittedUnexpired.workers.expiredLeases).toEqual([]);
+    expect(submittedUnexpired.workers.readyTicketIds).toEqual(["T-1"]);
+
+    const submittedExpired = buildStatusSummary({
+      store: seededStore({
+        workers: true,
+        tickets: [ticket({ id: "T-2", state: "submitted" })],
+        leases: [
+          makeLease({
+            id: "L-sub-old",
+            ticket: "T-2",
+            holder: "worker:1",
+            heartbeat: "2026-01-01T00:00:00Z",
+            ttl_seconds: 60,
+          }),
+        ],
+      }),
+      status: "live",
+      loaded: true,
+      now: NOW,
+    });
+    expect(submittedExpired.workers.state).toBe("idle");
+    expect(submittedExpired.workers.tone).toBe("good");
+    expect(submittedExpired.workers.activeLeases).toEqual([]);
+    expect(submittedExpired.workers.expiredLeases).toEqual([]);
+  });
 });
 
 function jsonResponse(body: unknown, status = 200) {

@@ -50,9 +50,9 @@ export interface WorkerReadiness {
    * unreported/malformed in `GET /state`.
    */
   serverWorkers: boolean | null;
-  /** Non-terminal leases whose expiry is strictly in the future (`expiresAt > now`). */
+  /** Active execution leases (`leased`/`running` or orphan) whose expiry is strictly in the future (`expiresAt > now`). */
   activeLeases: LiveLease[];
-  /** Non-terminal leases whose expiry is at or before `now` (or invalid), excluding superseded ones. */
+  /** Active execution leases (`leased`/`running` or orphan) whose expiry is at or before `now` (or invalid), excluding superseded ones. */
   expiredLeases: LiveLease[];
   /** Non-terminal `leased` / `running` tickets that currently have no active lease. */
   lapsedTicketIds: TicketId[];
@@ -222,7 +222,10 @@ export function buildStatusSummary(input: StatusSummaryInput): StatusSummary {
   const candidateExpiredLeases: LiveLease[] = [];
   for (const lease of store.leases.values()) {
     const ticket = store.tickets.get(lease.ticket);
-    if (ticket && (ticket.state === "closed" || ticket.state === "cancelled")) continue;
+    // `tm-core`'s `leases` table has no liveness flag; `Store::submit` transitions
+    // `running -> submitted` without deleting the prior lease row, so effective lease liveness
+    // follows ticket state (`leased` or `running`). Retain orphan rows (`!ticket`) defensively.
+    if (ticket && ticket.state !== "leased" && ticket.state !== "running") continue;
     if (Number.isFinite(lease.expiresAt) && lease.expiresAt > now) {
       activeLeases.push(lease);
     } else {
