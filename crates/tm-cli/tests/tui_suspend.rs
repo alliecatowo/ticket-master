@@ -262,7 +262,7 @@ mod unix_tests {
 
     fn check_fullscreen(pty: &mut support::Pty, cols: usize, rows: usize) {
         assert!(
-            wait_until(SHORT_WAIT, || {
+            wait_until(WAIT, || {
                 pty.alternate_screen()
                     && pty.bracketed_paste()
                     && pty.mouse_capture()
@@ -274,8 +274,14 @@ mod unix_tests {
         );
     }
 
-    fn type_and_clear(pty: &mut support::Pty, text: &str) {
-        pty.write(text.as_bytes()).unwrap();
+    fn start_draft(pty: &mut support::Pty) {
+        pty.write(b"draft-").unwrap();
+        assert!(has(&pty.wait_for("draft-", SHORT_WAIT), "draft-"));
+    }
+
+    fn finish_draft(pty: &mut support::Pty, suffix: &str) {
+        pty.write(suffix.as_bytes()).unwrap();
+        let text = &format!("draft-{suffix}");
         assert!(has(&pty.wait_for(text, SHORT_WAIT), text));
         pty.write(&[0x15]).unwrap(); // Ctrl-U
         assert!(!has(&pty.wait_until_gone(text, SHORT_WAIT), text));
@@ -302,6 +308,7 @@ mod unix_tests {
         let mut guard = ChildCleanupGuard::new(pid);
         check_fullscreen(&mut pty, 100, 30);
         for (cols, rows, text) in [(60, 20, "cycle1-ok"), (120, 36, "cycle2-ok")] {
+            start_draft(&mut pty);
             send_signal("TSTP", pid);
             assert!(wait_until(SHORT_WAIT, || is_stopped(pid)));
             assert!(wait_until(SHORT_WAIT, || !pty.alternate_screen()
@@ -312,7 +319,7 @@ mod unix_tests {
             send_signal("CONT", pid);
             assert!(wait_until(SHORT_WAIT, || !is_stopped(pid)));
             check_fullscreen(&mut pty, usize::from(cols), usize::from(rows));
-            type_and_clear(&mut pty, text);
+            finish_draft(&mut pty, text);
         }
         quit_and_check_shell(&mut pty, &mut guard);
     }
@@ -336,7 +343,7 @@ mod unix_tests {
         let pid = pty.pid().unwrap();
         let mut guard = ChildCleanupGuard::new(pid);
         check_fullscreen(&mut pty, 100, 30);
-
+        start_draft(&mut pty);
         send_signal("TSTP", pid);
         assert!(
             wait_until(SHORT_WAIT, || {
@@ -354,7 +361,7 @@ mod unix_tests {
         );
         assert!(pty.is_running() && !is_stopped(pid));
         check_fullscreen(&mut pty, 100, 30);
-        type_and_clear(&mut pty, "still-here");
+        finish_draft(&mut pty, "still-here");
         quit_and_check_shell(&mut pty, &mut guard);
     }
 }

@@ -905,7 +905,8 @@ mod tests {
             ));
             tokio::task::yield_now().await;
 
-            println!("{CHILD_READY_LINE}");
+            // Serial libtest prints its test label without a newline. Keep the marker distinct.
+            println!("\n{CHILD_READY_LINE}");
             io::stdout().flush().ok();
 
             shutdown.notified().await;
