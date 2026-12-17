@@ -1,4 +1,4 @@
-import type { TicketmasterClient, TransitionCommand, WireEvent } from "@ticketmaster/client";
+import { TicketmasterApiError, type TicketmasterClient, type TransitionCommand } from "@ticketmaster/client";
 import * as vscode from "vscode";
 import type { DecisionCodeLensProvider } from "../codelens/decisionCodeLensProvider";
 import type { LeaseDecorationProvider } from "../leases/leaseDecorationProvider";
@@ -34,47 +34,23 @@ async function pickTicketId(deps: CommandDeps, submittedOnly = false): Promise<s
   return picked?.label;
 }
 
-async function currentSubmission(client: TicketmasterClient, id: string) {
-  let cursor: number | undefined;
-  let latest: WireEvent<"ticket.submitted"> | undefined;
-  do {
-    const { events, next } = await client.getTicketEvents(id, cursor);
-    for (const event of events) {
-      if (event.kind === "ticket.submitted") {
-        latest = event as WireEvent<"ticket.submitted">;
-      }
-    }
-    if (next !== null && (!Number.isSafeInteger(next) || next <= (cursor ?? 0))) {
-      throw new Error("Ticket history returned an invalid pagination cursor.");
-    }
-    cursor = next ?? undefined;
-  } while (cursor !== undefined);
-  return latest;
-}
-
 async function reviewTicket(deps: CommandDeps, id: string): Promise<void> {
   const { client } = deps;
-  const ticket = await client.getTicket(id);
-  if (ticket.state !== "submitted") {
+  const { ticket, submission } = await client.getTicketReview(id);
+  if (ticket.state !== "submitted" || !submission) {
     throw new Error("The ticket is no longer awaiting review.");
   }
 
-  const submission = await currentSubmission(client, id);
-  if (!submission) {
-    throw new Error("The submission could not be found in the ticket history.");
-  }
-
-  const snapshot = await client.getState();
-  const evidence = snapshot.evidence.filter((item) => item.ticket === id);
+  const { evidence } = submission;
   const document = await vscode.workspace.openTextDocument({
     language: "plaintext",
     content: [
       `${id} — ${ticket.objective}`,
       "",
       "Submission summary",
-      submission.payload.summary,
+      submission.summary,
       "",
-      "Evidence attached to the ticket",
+      "Evidence for this submission",
       ...(evidence.length
         ? evidence.map((item) => `${item.artifact} (${item.kind}) — ${item.summary}`)
         : ["No evidence attached."]),
@@ -93,16 +69,21 @@ async function reviewTicket(deps: CommandDeps, id: string): Promise<void> {
   });
   if (input === undefined || (sendBack && !input.trim())) return;
 
-  const latest = await currentSubmission(client, id);
-  if (latest?.seq !== submission.seq || (await client.getTicket(id)).state !== "submitted") {
-    throw new Error("The submission changed. Reopen Review Ticket before deciding.");
-  }
-
   const actor = `human:${process.env.USER ?? "unknown"}`;
+  const expected_submission_seq = submission.seq;
   const command: TransitionCommand = sendBack
-    ? { reject: { reason: input.trim(), actor } }
-    : { accept: { note: input.trim() || null, actor } };
-  await client.transition(id, command);
+    ? { reject: { reason: input.trim(), actor, expected_submission_seq } }
+    : { accept: { note: input.trim() || null, actor, expected_submission_seq } };
+  try {
+    await client.transition(id, command);
+  } catch (error) {
+    if (error instanceof TicketmasterApiError && error.status === 409) {
+      throw new Error("The decision conflicted with the current ticket state. Reopen Review Ticket before deciding.", {
+        cause: error,
+      });
+    }
+    throw error;
+  }
   void vscode.window.showInformationMessage(sendBack ? `Sent back ${id}` : `Accepted ${id}`);
   try {
     await refreshAll(deps);

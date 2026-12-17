@@ -30,6 +30,7 @@ import type {
   SessionId,
   Ticket,
   TicketId,
+  TicketReview,
   TransitionCommand,
   UpdateTicketInput,
   WireEvent,
@@ -124,9 +125,8 @@ export class TicketmasterClient {
     return this.request("GET", `/tickets/${encodeURIComponent(id)}`);
   }
 
-  getTicketEvents(id: TicketId, after?: number): Promise<{ events: WireEvent[]; next: number | null }> {
-    const query = after === undefined ? "" : `?after=${after}`;
-    return this.request("GET", `/tickets/${encodeURIComponent(id)}/events${query}`);
+  getTicketReview(id: TicketId): Promise<TicketReview> {
+    return this.request("GET", `/tickets/${encodeURIComponent(id)}/review`);
   }
 
   updateTicket(id: TicketId, input: UpdateTicketInput): Promise<Ticket> {

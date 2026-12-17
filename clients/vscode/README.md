@@ -91,10 +91,12 @@ by, since they take plain data in and return plain data out.
 
 Run **Ticketmaster: Review Ticket** from the Command Palette and select a
 submitted ticket. The preview shows the latest submission summary and the
-evidence attached to the ticket. Choose **Accept** and optionally add a note,
+evidence for that submission. Choose **Accept** and optionally add a note,
 or choose **Send Back** and enter what the next attempt should fix. Cancelling
 a prompt leaves the ticket unchanged. Your decision uses the configured
-server and the extension's existing human actor.
+server and the extension's existing human actor. If the submission changes
+before your decision reaches the server, reopen **Review Ticket** to review
+the new submission.
 
 ## What is not built
 

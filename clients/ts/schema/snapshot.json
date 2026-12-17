@@ -46,7 +46,12 @@
           "required": ["actor"],
           "properties": {
             "note": { "type": "string" },
-            "actor": { "$ref": "#/definitions/ParticipantId" }
+            "actor": { "$ref": "#/definitions/ParticipantId" },
+            "expected_submission_seq": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Submission sequence from the ticket review endpoint; a superseded sequence returns 409"
+            }
           }
         },
         "reject": {
@@ -55,7 +60,12 @@
           "required": ["reason", "actor"],
           "properties": {
             "reason": { "type": "string", "minLength": 1, "pattern": "\\S" },
-            "actor": { "$ref": "#/definitions/ParticipantId" }
+            "actor": { "$ref": "#/definitions/ParticipantId" },
+            "expected_submission_seq": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Submission sequence from the ticket review endpoint; a superseded sequence returns 409"
+            }
           }
         },
         "retry": {

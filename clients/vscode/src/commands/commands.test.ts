@@ -1,4 +1,4 @@
-import type { TicketmasterClient } from "@ticketmaster/client";
+import { TicketmasterApiError, type TicketmasterClient } from "@ticketmaster/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // `commands.ts` imports `vscode`, which is only available inside a real
@@ -138,18 +138,17 @@ describe("review ticket", () => {
     mocks.showInputBox.mockReset();
     mocks.showQuickPick.mockReset();
     mocks.showErrorMessage.mockClear();
+    mocks.showInformationMessage.mockClear();
     mocks.openTextDocument.mockClear();
     const client = Object.assign(makeClient(), {
-      getTicket: vi.fn().mockResolvedValue({ state: "submitted", objective: "Add tests" }),
-      getState: vi.fn().mockResolvedValue({ evidence: [
-        { ticket: "T-1", artifact: "A-1", kind: "human_attestation", summary: "Fixture output" },
-        { ticket: "T-2", artifact: "A-2", summary: "Other ticket" },
-      ] }),
-      getTicketEvents: vi.fn(async (_id: string, after?: number) =>
-        after === undefined
-          ? { events: [{ seq: 2, kind: "ticket.submitted", payload: { summary: "Old summary" } }], next: 2 }
-          : { events: [{ seq: 5, kind: "ticket.submitted", payload: { summary: "Current summary" } }], next: null },
-      ),
+      getTicketReview: vi.fn().mockResolvedValue({
+        ticket: { state: "submitted", objective: "Add tests" },
+        submission: {
+          seq: 5,
+          summary: "Current summary",
+          evidence: [{ ticket: "T-1", artifact: "A-1", kind: "human_attestation", summary: "Fixture output" }],
+        },
+      }),
     });
     const deps = makeDeps(client);
     mocks.registerCommand.mockClear();
@@ -158,7 +157,7 @@ describe("review ticket", () => {
     return { client, deps, run };
   }
 
-  it("shows current paginated summary and ticket evidence and accepts with an optional note", async () => {
+  it("shows current submission summary and evidence and accepts with an optional note", async () => {
     const { client, deps, run } = setupReview();
     mocks.showQuickPick.mockResolvedValue("Accept");
     mocks.showInputBox.mockResolvedValue("");
@@ -166,9 +165,8 @@ describe("review ticket", () => {
     const [document] = mocks.openTextDocument.mock.calls[0];
     expect(document.content).toContain("Current summary");
     expect(document.content).toContain("A-1 (human_attestation) — Fixture output");
-    expect(document.content).not.toMatch(/Old summary|Other ticket/);
     expect(client.transition).toHaveBeenCalledWith("T-1", {
-      accept: { note: null, actor: expect.stringMatching(/^human:/) },
+      accept: { note: null, actor: expect.stringMatching(/^human:/), expected_submission_seq: 5 },
     });
     expect(deps.treeProvider.refresh).toHaveBeenCalledOnce();
   });
@@ -188,30 +186,27 @@ describe("review ticket", () => {
     vi.mocked(client.transition).mockRejectedValue(new Error("Only an authorized reviewer can decide"));
     await run();
     expect(client.transition).toHaveBeenCalledWith("T-1", {
-      reject: { reason: "Add boundary tests", actor: expect.stringMatching(/^human:/) },
+      reject: { reason: "Add boundary tests", actor: expect.stringMatching(/^human:/), expected_submission_seq: 5 },
     });
     expect(mocks.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining("authorized reviewer"));
     expect(deps.treeProvider.refresh).not.toHaveBeenCalled();
   });
 
-  it("stops on a repeated history cursor without sending a transition", async () => {
-    const { client, run } = setupReview();
-    client.getTicketEvents.mockResolvedValue({ events: [], next: 2 });
-    await run();
-    expect(client.getTicketEvents).toHaveBeenCalledTimes(2);
-    expect(client.transition).not.toHaveBeenCalled();
-    expect(mocks.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining("invalid pagination cursor"));
-  });
-
-  it("rejects a superseded review", async () => {
-    const { client, run } = setupReview();
+  it("reports a conflict if the submission changes after the preview", async () => {
+    const { client, deps, run } = setupReview();
     mocks.showQuickPick.mockResolvedValue("Accept");
     mocks.showInputBox.mockResolvedValue("");
-    client.getTicketEvents
-      .mockResolvedValueOnce({ events: [{ seq: 5, kind: "ticket.submitted", payload: { summary: "Review this" } }], next: null })
-      .mockResolvedValueOnce({ events: [{ seq: 8, kind: "ticket.submitted", payload: { summary: "Different attempt" } }], next: null });
+    vi.mocked(client.transition).mockImplementation(async () => {
+      expect(mocks.openTextDocument).toHaveBeenCalledOnce();
+      throw new TicketmasterApiError(409, { error: "conflict", message: "The submission changed" });
+    });
     await run();
-    expect(client.transition).not.toHaveBeenCalled();
-    expect(mocks.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining("submission changed"));
+    expect(client.getTicketReview).toHaveBeenCalledOnce();
+    expect(client.transition).toHaveBeenCalledWith("T-1", {
+      accept: { note: null, actor: expect.any(String), expected_submission_seq: 5 },
+    });
+    expect(mocks.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining("Reopen Review Ticket"));
+    expect(mocks.showInformationMessage).not.toHaveBeenCalled();
+    expect(deps.treeProvider.refresh).not.toHaveBeenCalled();
   });
 });
