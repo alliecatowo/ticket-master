@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
+import type { TicketReview, TicketState } from "../api/types";
 import { PresenceBar } from "../components/PresenceBar";
 import { TicketActions } from "../components/TicketActions";
 import { StateBadge, WorkerGlyph } from "../components/TicketRow";
 import { useTicketmaster } from "../hooks/useTicketmaster";
+import { useTicketReview } from "../hooks/useTicketReview";
 import { describeEvent } from "./timelineModel";
 import {
   choicesFor,
@@ -16,16 +18,51 @@ import {
 } from "./ticketsModel";
 
 /**
- * One ticket: objective, state and attempts, failure history, the submission and its evidence,
- * the event timeline, and the actions its state allows (the TUI's peek, as a page).
+ * One ticket: objective, state and attempts, failure history, the coherent current submission
+ * and its evidence (separate from other ticket evidence), the event timeline, and the actions
+ * its state allows (the TUI's peek, as a page).
  */
 export function TicketView() {
   const { id } = useParams<{ id: string }>();
   const { store, now, loaded } = useTicketmaster();
   const ticket = id ? store.tickets.get(id) : undefined;
   const overview = useMemo(() => (ticket ? overviewOf(ticket, store, now) : undefined), [ticket, store, now]);
+  const {
+    review,
+    loading: reviewLoading,
+    error: reviewError,
+    pinned,
+    ready: reviewReady,
+    hasNewerSubmission,
+    movedOutOfReview,
+    refresh,
+    clearStaleOnSuccess,
+  } = useTicketReview(id, { enabled: Boolean(id && ticket) });
 
-  if (!ticket || !overview) {
+  // While pinned on a `submitted` review, keep action controls bound to the pinned snapshot so
+  // background flicker does not drop an open draft. Also prefer a freshly refreshed non-submitted
+  // review snapshot when it already knows the ticket left `submitted` ahead of SSE.
+  const actionTicket =
+    review && (pinned || (review.ticket.state !== "submitted" && ticket?.state === "submitted"))
+      ? review.ticket
+      : ticket;
+  const actionOverview = useMemo(
+    () => (actionTicket ? overviewOf(actionTicket, store, now) : undefined),
+    [actionTicket, store, now],
+  );
+
+  const submission = review?.submission ?? null;
+  const currentEvidence = useMemo(() => submission?.evidence ?? [], [submission]);
+  const currentArtifactIds = useMemo(
+    () => new Set(currentEvidence.map((e) => e.artifact)),
+    [currentEvidence],
+  );
+  const otherEvidence = useMemo(
+    () => (overview ? overview.evidence.filter((e) => !currentArtifactIds.has(e.artifact)) : []),
+    [overview, currentArtifactIds],
+  );
+
+  if (!ticket || !overview || !actionOverview) {
     return (
       <section className="page" data-testid="ticket-view">
         <BackLink />
@@ -34,6 +71,11 @@ export function TicketView() {
       </section>
     );
   }
+
+  const showSubmissionCard =
+    submission !== null ||
+    overview.state === "submitted" ||
+    (review === null && (reviewLoading || reviewError !== null || overview.submission !== null));
 
   return (
     <section className="page" data-testid="ticket-view">
@@ -53,7 +95,16 @@ export function TicketView() {
         </div>
       </header>
 
-      <ActionPanel overview={overview} />
+      <ActionPanel
+        overview={actionOverview}
+        expectedSubmissionSeq={submission?.seq}
+        reviewReady={reviewReady}
+        hasNewerSubmission={hasNewerSubmission}
+        movedOutOfReview={movedOutOfReview}
+        liveState={ticket.state}
+        onRefreshReview={refresh}
+        onActionSuccess={clearStaleOnSuccess}
+      />
 
       <div className="detail__grid">
         <div className="detail__main">
@@ -61,25 +112,61 @@ export function TicketView() {
             <p className="prose">{overview.objective}</p>
           </Card>
 
-          {(overview.submission || overview.evidence.length > 0) && (
-            <Card title="Submission">
-              {overview.submission ? (
-                <p className="prose">{overview.submission}</p>
+          {showSubmissionCard && (
+            <Card title="Submission" testId="submission-card">
+              {reviewLoading && !review ? (
+                <p className="hint">Loading submission…</p>
+              ) : reviewError && !review ? (
+                <div className="actions__error" role="alert">
+                  Couldn't load submission review: {reviewError}{" "}
+                  <button type="button" className="banner__retry" onClick={() => void refresh()}>
+                    Retry
+                  </button>
+                </div>
+              ) : submission ? (
+                <>
+                  {submission.summary ? (
+                    <p className="prose" data-testid="submission-summary">
+                      {submission.summary}
+                    </p>
+                  ) : (
+                    <p className="hint">No summary recorded.</p>
+                  )}
+                  {currentEvidence.length > 0 ? (
+                    <ul className="evidence" data-testid="submission-evidence">
+                      {currentEvidence.map((e, i) => (
+                        <li key={`${e.artifact}-${i}`}>
+                          <span className="chip">{e.kind}</span>
+                          <code>{e.artifact}</code>
+                          <span className="evidence__summary">{e.summary}</span>
+                          <span className="muted">by {e.produced_by}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="hint" data-testid="submission-evidence">
+                      No evidence linked to this submission.
+                    </p>
+                  )}
+                </>
               ) : (
-                <p className="hint">{store.historyReady ? "No summary recorded." : "Reading the event log…"}</p>
+                <p className="hint">No submission recorded.</p>
               )}
-              {overview.evidence.length > 0 && (
-                <ul className="evidence">
-                  {overview.evidence.map((e, i) => (
-                    <li key={`${e.artifact}-${i}`}>
-                      <span className="chip">{e.kind}</span>
-                      <code>{e.artifact}</code>
-                      <span className="evidence__summary">{e.summary}</span>
-                      <span className="muted">by {e.produced_by}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
+            </Card>
+          )}
+
+          {review !== null && otherEvidence.length > 0 && (
+            <Card title="Other ticket evidence" testId="other-evidence">
+              <ul className="evidence">
+                {otherEvidence.map((e, i) => (
+                  <li key={`${e.artifact}-${i}`}>
+                    <span className="chip">{e.kind}</span>
+                    <code>{e.artifact}</code>
+                    <span className="evidence__summary">{e.summary}</span>
+                    <span className="muted">by {e.produced_by}</span>
+                  </li>
+                ))}
+              </ul>
             </Card>
           )}
 
@@ -198,9 +285,17 @@ function BackLink() {
   );
 }
 
-function Card({ title, children }: { title: string; children: React.ReactNode }) {
+function Card({
+  title,
+  testId,
+  children,
+}: {
+  title: string;
+  testId?: string;
+  children: React.ReactNode;
+}) {
   return (
-    <section className="card">
+    <section className="card" data-testid={testId}>
       <h2 className="card__title">{title}</h2>
       {children}
     </section>
@@ -224,25 +319,49 @@ const PANEL_COPY: Record<string, { title: string; body: (o: TicketOverview) => s
 };
 
 /** The state's choices up front, like the TUI's peek, with Cancel beside them. */
-function ActionPanel({ overview }: { overview: TicketOverview }) {
+function ActionPanel({
+  overview,
+  expectedSubmissionSeq,
+  reviewReady,
+  hasNewerSubmission,
+  movedOutOfReview,
+  liveState,
+  onRefreshReview,
+  onActionSuccess,
+}: {
+  overview: TicketOverview;
+  expectedSubmissionSeq?: number;
+  reviewReady: boolean;
+  hasNewerSubmission: boolean;
+  movedOutOfReview: boolean;
+  liveState: TicketState;
+  onRefreshReview: () => Promise<TicketReview | null>;
+  onActionSuccess: () => void;
+}) {
   const copy = PANEL_COPY[overview.state];
   const hasChoices = choicesFor(overview.state).length > 0;
-  if (!hasChoices) {
-    return (
-      <div className="panel panel--quiet">
-        <TicketActions overview={overview} />
-      </div>
-    );
-  }
   return (
-    <div className={`panel panel--${overview.group}`} data-testid="action-panel">
-      {copy && (
+    <div
+      className={hasChoices ? `panel panel--${overview.group}` : "panel panel--quiet"}
+      data-testid={hasChoices ? "action-panel" : undefined}
+    >
+      {hasChoices && copy ? (
         <div className="panel__copy">
           <p className="panel__title">{copy.title}</p>
           <p className="panel__body">{copy.body(overview)}</p>
         </div>
-      )}
-      <TicketActions overview={overview} keys />
+      ) : null}
+      <TicketActions
+        overview={overview}
+        keys={hasChoices}
+        expectedSubmissionSeq={expectedSubmissionSeq}
+        reviewReady={reviewReady}
+        hasNewerSubmission={hasNewerSubmission}
+        movedOutOfReview={movedOutOfReview}
+        liveState={liveState}
+        onRefreshReview={onRefreshReview}
+        onActionSuccess={onActionSuccess}
+      />
     </div>
   );
 }
