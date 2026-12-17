@@ -236,3 +236,4 @@ Run it before considering any change done. ✅
 </div>
 
 <!-- Disposable fixture for the opt-in, provider-disabled review workflow. -->
+<!-- Second benign revision verifies synchronize and new head binding. -->
