@@ -34,6 +34,13 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo run -p xtask -- hygiene
+      - name: Verify starter templates from the workspace lockfile cache
+        run: |
+          CARGO_HOME="$(mktemp -d)"
+          export CARGO_HOME
+          trap 'rm -rf -- "$CARGO_HOME"' EXIT
+          cargo fetch --locked
+          cargo test --locked --offline -j 2 -p tm-templates --test starter_templates
 
   audit:
     runs-on: ubuntu-latest
