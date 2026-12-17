@@ -570,7 +570,7 @@ impl Store {
             crate::schema::migrate(&mut conn, clock.as_ref())?;
             Self::read_counters(&conn)?
         };
-        let ids: Arc<dyn IdSource> = Arc::new(CounterIds::with_counters(counters, 0));
+        let ids: Arc<dyn IdSource> = Arc::new(CounterIds::with_artifact_entropy(counters));
         Store::open_with_at(state_dir, clock, ids)
     }
 
@@ -2148,12 +2148,6 @@ impl Store {
         let meta = tm_auth::redact_json(&meta);
         let id = ArtifactId::new(self.ids.next(IdKind::Artifact).as_str())?;
         let (hash, storage) = crate::artifact::plan_storage(&self.state_dir, &bytes);
-        if let ArtifactStorage::OnDisk(path) = &storage {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(path, &bytes)?;
-        }
         let storage_text = encode_artifact_storage(&storage);
         let kind_text = to_json_text(&kind)?;
         let meta_text = serde_json::to_string(&meta).map_err(TmError::from)?;
@@ -2163,7 +2157,11 @@ impl Store {
         let storage_text_for_sql = storage_text.clone();
 
         self.run_command_with_extra(
-            move |_view| {
+            move |view| {
+                if view.artifacts.contains_key(&id) {
+                    return Err(TmError::conflict(format!("artifact ID {id} is already in use")));
+                }
+
                 Ok(vec![EventDraft::new(
                     actor,
                     Id::from(id.clone()),
@@ -2194,6 +2192,12 @@ impl Store {
                         ],
                     )
                     .map_err(storage_err)?;
+                if let ArtifactStorage::OnDisk(path) = &storage {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(path, &bytes)?;
+                }
                 Ok(())
             },
         )
@@ -5108,6 +5112,63 @@ mod tests {
             ArtifactStorage::Inline(_) => panic!("bytes over INLINE_LIMIT_BYTES must spill"),
         }
         assert!(!tmp.path().join(".tm").exists());
+    }
+
+    #[test]
+    fn an_artifact_id_collision_does_not_replace_metadata_or_write_another_blob() {
+        let (dir, original_store) = open_store();
+        let original = vec![b'a'; crate::artifact::INLINE_LIMIT_BYTES + 1];
+        let original_events = original_store
+            .store_artifact(
+                ArtifactKind::Report,
+                "text/plain".into(),
+                original.clone(),
+                serde_json::json!({ "candidate": "original" }),
+                None,
+                actor(),
+            )
+            .expect("store original artifact");
+        let id = ArtifactId::new(original_events[0].subject.as_str()).expect("artifact ID");
+        let original_artifact = original_store.view().expect("view").artifacts[&id].clone();
+
+        // A second deterministic source with the same starting seed forces the same generated ID.
+        let reopened = Store::open_with(
+            dir.path(),
+            Arc::new(FixedClock::epoch()),
+            Arc::new(CounterIds::new()),
+        )
+        .expect("open with colliding ID source");
+        let collision = reopened
+            .store_artifact(
+                ArtifactKind::File,
+                "application/octet-stream".into(),
+                vec![b'b'; original.len()],
+                serde_json::json!({ "candidate": "replacement" }),
+                None,
+                actor(),
+            )
+            .expect_err("the generated ID is already in use");
+        assert!(matches!(collision, TmError::Conflict(_)));
+
+        let view = reopened.view().expect("view after conflict");
+        assert_eq!(view.artifacts.len(), 1);
+        assert_eq!(view.artifacts[&id], original_artifact);
+        let ArtifactStorage::OnDisk(path) = &original_artifact.storage else {
+            panic!("large fixture must spill");
+        };
+        assert_eq!(std::fs::read(path).expect("original bytes"), original);
+        assert_eq!(
+            std::fs::read_dir(reopened.state_dir().join("artifacts"))
+                .expect("artifact blobs")
+                .count(),
+            1
+        );
+        assert_eq!(
+            reopened
+                .event_count_for(&id.into())
+                .expect("artifact events"),
+            1
+        );
     }
 
     #[test]
