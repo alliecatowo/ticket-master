@@ -5,11 +5,12 @@
 //! and the only way to catch that is to actually build it (`SPEC.md` §27.2). `--offline` in each
 //! `verify.toml` keeps this test network-free and deterministic, per this workspace's hygiene
 //! rule against network access in tests: every dependency each starter template needs is already
-//! warm in the local cargo registry cache, since this workspace's own crates already depend on
-//! the same ratatui/axum/tokio/crossterm versions.
+//! warm in the local Cargo registry cache. CI also runs this suite with a fresh
+//! Cargo home populated by `cargo fetch --locked` from the workspace.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 use tm_templates::verify::{self, MemoryCommandCache, ProcessCommandExecutor};
 use tm_templates::{apply, Template};
@@ -60,12 +61,23 @@ fn scaffold_and_verify(name: &str, params: BTreeMap<String, String>) {
         "starter template {name} ships a verify.toml with zero checks"
     );
 
+    for check in &verify_spec.checks {
+        assert!(
+            check.argv.iter().any(|arg| arg == "--offline"),
+            "check {:?} of starter template {name} must run offline",
+            check.name
+        );
+    }
+
     let cache = MemoryCommandCache::new();
     let executor = ProcessCommandExecutor;
     let clock = FixedClock::epoch();
     let ids = CounterIds::new();
     let actor = ParticipantId::system();
 
+    // Each Cargo command gets two jobs, so run only one scaffold build at a time.
+    static BUILD_LOCK: Mutex<()> = Mutex::new(());
+    let _build_lock = BUILD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let report = verify::run(
         &verify_spec,
         dest.path(),

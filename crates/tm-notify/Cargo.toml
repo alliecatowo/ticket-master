@@ -20,7 +20,7 @@ tracing = { workspace = true }
 # `terminal-notifier` (itself a tiny signed `.app`, invoked as a CLI) exists to paper over. See
 # `docs/decisions/D-007-desktop-notifications.md`.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-notify-rust = "4"
+notify-rust = "4.19"
 
 [dev-dependencies]
 tempfile = { workspace = true }
