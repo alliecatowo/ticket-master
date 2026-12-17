@@ -257,6 +257,138 @@ pub fn spawn_headless_background_runner(
     Ok(spawn_runner_loop(project, interval, dispatcher))
 }
 
+/// Handle to a background scheduler runner that supports cooperative, bounded shutdown.
+///
+/// Dropping a `BackgroundRunner` without calling [`Self::drain`] or [`Self::abort`] signals
+/// shutdown and aborts its task so a failed startup path never leaks a detached runner.
+pub struct BackgroundRunner {
+    shutdown: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl BackgroundRunner {
+    #[cfg(test)]
+    pub(crate) fn from_test_parts(
+        shutdown: tokio::sync::watch::Sender<bool>,
+        handle: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        BackgroundRunner { shutdown, handle }
+    }
+
+    /// Signal the background runner to stop starting new scheduler ticks.
+    ///
+    /// Idempotent. Any tick already in progress finishes its SQLite transaction cleanly before
+    /// the runner loop exits.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.send_if_modified(|stopped| {
+            if *stopped {
+                false
+            } else {
+                *stopped = true;
+                true
+            }
+        });
+    }
+
+    /// Signal shutdown and wait until `deadline` for the runner task to exit cleanly.
+    ///
+    /// Returns `true` if the runner exited cleanly before `deadline`, or `false` if `deadline`
+    /// elapsed (in which case the task is aborted cleanly) or the task terminated abnormally.
+    pub async fn drain(mut self, deadline: tokio::time::Instant) -> bool {
+        self.begin_shutdown();
+        match tokio::time::timeout_at(deadline, &mut self.handle).await {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                if !err.is_cancelled() {
+                    tracing::warn!(error = %err, "background runner task exited abnormally");
+                }
+                false
+            }
+            Err(_) => {
+                self.handle.abort();
+                false
+            }
+        }
+    }
+
+    /// Signal shutdown and immediately abort the runner task without waiting for it to drain.
+    pub fn abort(self) {
+        self.begin_shutdown();
+        self.handle.abort();
+    }
+}
+
+impl Drop for BackgroundRunner {
+    fn drop(&mut self) {
+        self.begin_shutdown();
+        self.handle.abort();
+    }
+}
+
+/// Like [`spawn_background_runner`], but returns a [`BackgroundRunner`] that can be asked to stop
+/// starting new ticks and drained within a bounded deadline on shutdown.
+///
+/// # Errors
+/// Fails up front if the dispatcher can't be built (typically: no provider configured).
+pub fn spawn_background_runner_stoppable(
+    project: Arc<Project>,
+    interval: Duration,
+) -> tm_types::Result<BackgroundRunner> {
+    let dispatcher =
+        crate::dispatch::build_dispatcher(&project, tokio::runtime::Handle::current(), None, None)?;
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = spawn_runner_loop_with_shutdown(project, interval, dispatcher, shutdown_rx);
+    Ok(BackgroundRunner { shutdown, handle })
+}
+
+fn spawn_runner_loop_with_shutdown(
+    project: Arc<Project>,
+    interval: Duration,
+    dispatcher: Arc<tm_scheduler::dispatch::ExecutorDispatcher>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let mut policy = tm_scheduler::SchedulingPolicy::conservative_default();
+        policy.available_roles = tm_types::Role::ALL.iter().copied().collect();
+        let loop_driver =
+            tm_scheduler::SchedulerLoop::new(&project.store, project.clock.clone(), policy)
+                .with_dispatcher(dispatcher);
+        let mut timer = tokio::time::interval(interval);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = async { let _ = shutdown_rx.wait_for(|&stopped| stopped).await; } => break,
+                _ = timer.tick() => {}
+            }
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            match is_scheduler_paused(&project) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "background runner could not read the pause flag");
+                    continue;
+                }
+            }
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            match loop_driver.tick(scheduler_actor()) {
+                Ok(events) if !events.is_empty() => {
+                    tracing::debug!(events = events.len(), "background runner tick");
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "background runner tick failed"),
+            }
+        }
+    })
+}
+
 fn spawn_runner_loop(
     project: std::sync::Arc<Project>,
     interval: Duration,
@@ -3218,6 +3350,36 @@ mod tests {
         assert!(
             strict.is_some(),
             "--strict-replay must turn cassette exhaustion into a hard error"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_runner_drains_cleanly_and_aborts_when_deadline_elapses() {
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(async move {
+            let _ = rx.wait_for(|&stopped| stopped).await;
+        });
+        let runner = BackgroundRunner::from_test_parts(tx, handle);
+        runner.begin_shutdown();
+        let drained = runner
+            .drain(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await;
+        assert!(
+            drained,
+            "cooperative runner should drain cleanly before deadline"
+        );
+
+        let (tx_stuck, _rx_stuck) = tokio::sync::watch::channel(false);
+        let stuck_handle = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+        });
+        let stuck_runner = BackgroundRunner::from_test_parts(tx_stuck, stuck_handle);
+        let drained_stuck = stuck_runner
+            .drain(tokio::time::Instant::now() + Duration::from_millis(50))
+            .await;
+        assert!(
+            !drained_stuck,
+            "stuck runner should report false and abort when deadline elapses"
         );
     }
 }
