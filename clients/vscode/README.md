@@ -3,8 +3,8 @@
 Editor surface for Ticketmaster (SPEC.md section 18.4): a tree view of
 milestones → tickets → children with state badges, editor decorations that
 show when the open file is covered by an active path lease, a CodeLens for
-decisions affecting the open file, and commands to open/claim/submit/record
-against a running `tm-server`.
+decisions affecting the open file, and commands to set server credentials and
+open/review/claim/submit/record against a running `tm-server`.
 
 ## Connect to Ticketmaster
 
@@ -47,26 +47,36 @@ The extension refreshes state on demand and on editor events.
   decision, anchored at line 0 (decisions in SPEC.md 4.6 are file-scoped,
   not line-scoped). `decisionCodeLensProvider.ts` adapts this onto
   `vscode.CodeLensProvider`.
-- **Commands** (`src/commands/commands.ts`, registered in
-  `src/extension.ts`): `ticketmaster.openTicket` (quick-pick + JSON
-  preview), `ticketmaster.reviewTicket` (submitted-ticket review),
-  `ticketmaster.claimTicket` (acquires a lease as
-  `human:$USER`), `ticketmaster.submitWithEvidence` (prompts for an
-  evidence summary, submits a `HumanAttestation`), `ticketmaster.recordDecision`
-  (prompts for subject/decision/reason, tags the active file as an affected
-  doc; also used to show an existing decision's detail when invoked from a
-  CodeLens), `ticketmaster.runOnSelection` (sends the selection to a `tm`
-  terminal — this shells out to the `tm` CLI from SPEC.md 15, it does not
-  call `tm-server` directly), and `ticketmaster.refresh`.
+- **Commands** (`src/commands/commands.ts` and `src/extension.ts`):
+  `ticketmaster.setServerToken` (masked bearer-token prompt stored per server
+  origin and path in `SecretStorage`), `ticketmaster.openTicket` (quick-pick +
+  JSON preview), `ticketmaster.reviewTicket` (submitted-ticket review),
+  `ticketmaster.claimTicket` (acquires a lease as `human:$USER`),
+  `ticketmaster.submitWithEvidence` (prompts for an evidence summary, submits a
+  `HumanAttestation`), `ticketmaster.recordDecision` (prompts for
+  subject/decision/reason, tags the active file as an affected doc; also used to
+  show an existing decision's detail when invoked from a CodeLens),
+  `ticketmaster.runOnSelection` (sends the selection to a `tm` terminal — this
+  shells out to the `tm` CLI from SPEC.md 15, it does not call `tm-server`
+  directly), and `ticketmaster.refresh`.
 - **Activity bar view + `package.json` contributes**: a "Ticketmaster"
   activity bar container with the milestones tree view, the commands
   above, context-menu wiring (open/claim on tree items, run-on-selection on
   editor selections), and a `ticketmaster.serverUrl` setting.
-- **Tests**: `vitest` unit tests for every pure module —
-  `src/shared/glob.test.ts`, `src/tree/treeModel.test.ts`,
-  `src/leases/leaseDecorations.test.ts`,
-  `src/codelens/decisionCodeLens.test.ts` — 30 tests, none of them import
-  `vscode` or require a host.
+- **Tests**:
+  - `vitest` unit suites for pure-logic modules: `src/shared/glob.test.ts`,
+    `src/tree/treeModel.test.ts`, `src/leases/leaseDecorations.test.ts`, and
+    `src/codelens/decisionCodeLens.test.ts`.
+  - `vitest` mocked-`vscode` suites: `src/commands/commands.test.ts`,
+    `src/serverCredentials.test.ts`, and `src/extension.test.ts` (invokes real
+    `activate()` against a real Node loopback HTTP server, both direct and
+    reverse-proxy prefixed, behind a minimal in-memory `vscode` +
+    `SecretStorage` stub).
+  - Real-server live activation fixture: `test/live-activation-fixture.mjs`
+    (`pnpm run test:live`), which loads the built `out/extension.js` esbuild
+    CommonJS bundle via a minimal `"vscode"` `Module._load` shim and exercises
+    authentication, proxy-prefix isolation, and ticket review end to end
+    against a real `tm serve` binary.
 
 ## Review a submitted ticket
 
@@ -89,52 +99,62 @@ the new submission.
 - `Lease.acquire`/`heartbeat`/`release` beyond the initial claim — the
   extension calls `POST /tickets/:id/lease` to claim a ticket but never
   heartbeats or releases it; a claimed lease will simply expire server-side.
-- Any VS Code Extension Test Runner ("host integration") tests. SPEC.md 18.4
-  says host integration should be exercised through the extension test
-  runner; none were added here — `*Provider.ts` and `extension.ts` are
-  wired by hand and covered only indirectly, by `tsc` type-checking the
-  `vscode` API calls and by unit-testing the pure logic each one delegates
-  to. They have not been run inside an actual VS Code instance.
+- Native Electron VS Code Extension Test Runner / OS keychain host acceptance
+  (running inside an actual Electron VS Code window with OS keychain-backed
+  `SecretStorage`). Both `src/extension.test.ts` and `pnpm run test:live`
+  exercise the real `activate()` entrypoint / built `out/extension.js` bundle
+  over real loopback HTTP (and a live `tm serve` binary in `test:live`), but
+  they use a synthetic in-memory `vscode` + `SecretStorage` shim; native
+  Electron VS Code and OS keychain host acceptance remain separate and
+  unverified.
 - A `.vscodeignore` / packaging (`vsce package`) step, an icon, a
   changelog, or marketplace metadata.
-- Error handling beyond a warning toast on the initial `/state` fetch
-  failing at activation; subsequent per-command failures propagate as
-  unhandled rejections rather than user-facing messages in most commands.
+- Error handling beyond activation warnings, credential errors, and review
+  command errors; other commands still let failures propagate as unhandled
+  rejections.
 
 ## Layout
 
+Network types and the REST client come from the workspace package
+`@ticketmaster/client` (`../ts`) and are bundled into `out/extension.js` by
+`esbuild.mjs`.
+
 ```
+esbuild.mjs                    bundles src/extension.ts + @ticketmaster/client -> out/extension.js
 src/
-  ticketmaster/         domain types + REST client (see caveat above)
-  shared/glob.ts         PathPattern glob matcher shared by leases + CodeLens
-  tree/                  treeModel.ts (pure) + ticketTreeProvider.ts (host)
-  leases/                leaseDecorations.ts (pure) + leaseDecorationProvider.ts (host)
-  codelens/              decisionCodeLens.ts (pure) + decisionCodeLensProvider.ts (host)
-  commands/commands.ts   command implementations (host)
-  extension.ts           activation: wires client, providers, commands
+  shared/glob.ts               PathPattern glob matcher shared by leases + CodeLens (+ .test.ts)
+  tree/                        treeModel.ts (pure + .test.ts) + ticketTreeProvider.ts (host)
+  leases/                      leaseDecorations.ts (pure + .test.ts) + leaseDecorationProvider.ts (host)
+  codelens/                    decisionCodeLens.ts (pure + .test.ts) + decisionCodeLensProvider.ts (host)
+  commands/                    commands.ts (host) + commands.test.ts (mocked vscode)
+  serverCredentials.ts         scoped SecretStorage + authenticated fetch (+ .test.ts)
+  extension.ts                 activation: wires client, providers, credentials, commands (+ .test.ts)
+test/
+  live-activation-fixture.mjs  live real-server fixture against built out/extension.js + tm serve
 ```
 
-## Commands run and their results
+## Building and testing
 
-```
-$ pnpm install
-Packages: +48, done. (esbuild's postinstall script was ignored by pnpm's
-build-script sandbox; approved separately with `pnpm approve-builds esbuild`
-so the vitest dep tree installs cleanly — this is a pnpm packaging quirk,
-not an extension issue.)
+```bash
+# Type-check and bundle out/extension.js
+pnpm run build
 
-$ pnpm test        # -> vitest run
- ✓ src/codelens/decisionCodeLens.test.ts (6 tests)
- ✓ src/leases/leaseDecorations.test.ts (8 tests)
- ✓ src/shared/glob.test.ts (9 tests)
- ✓ src/tree/treeModel.test.ts (7 tests)
- Test Files  4 passed (4)
-      Tests  30 passed (30)
+# Run Vitest unit + loopback activation tests (uses mocked vscode / SecretStorage)
+pnpm test
 
-$ pnpm run compile  # -> tsc -p ./
-(no output, exit 0 — strict mode, noUnusedLocals/Parameters all clean)
+# Run the live activation fixture against a real `tm serve` binary
+# (requires `out/extension.js` from `pnpm run build` and `target/debug/tm`,
+# or set TM_BIN=/path/to/tm)
+pnpm run test:live
 ```
 
-Not run: the extension inside an actual VS Code window (no VS Code host
-available in this environment), and anything against a live `tm-server`
-(none was running).
+`pnpm run test:live` creates a disposable temporary git/Ticketmaster repo,
+starts `tm serve --no-workers --token-file` with an isolated `HOME` and `0600`
+token file, and verifies the built `out/extension.js` bundle over both direct
+loopback and an in-process `/isolated/ticketmaster` reverse proxy (missing
+token, masked cancel, `401` recovery, origin and sibling-prefix isolation,
+adjacent-evidence exclusion, Accept/Send Back, stale `409` conflict without
+replay, zero token leakage, and final `tm --json ticket show` states).
+
+Native Electron VS Code extension host and OS keychain-backed `SecretStorage`
+acceptance remain separate and unverified by these automated Node tests.

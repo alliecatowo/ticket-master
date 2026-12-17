@@ -213,4 +213,151 @@ describe("TicketmasterClient", () => {
 
     await client.transition("T-1", { retry: { actor: "P-1" } });
   });
+
+  it.each(["", "/proxy/ticketmaster"])(
+    "fetches ticket review with current submission for prefix %j",
+    async (prefix) => {
+      const reviewBody = {
+        ticket: { id: "T-7", state: "submitted", objective: "Add review coverage" },
+        submission: {
+          seq: 11,
+          summary: "Implemented and verified",
+          evidence: [
+            {
+              ticket: "T-7",
+              kind: "test_run",
+              artifact: "A-3",
+              produced_by: "agent:worker",
+              ts: "2026-12-16T00:00:00Z",
+              summary: "All tests pass",
+            },
+          ],
+        },
+      };
+      const fetchMock = vi.fn(async (url: URL, init?: RequestInit) => {
+        expect(url.toString()).toBe(`http://127.0.0.1:4173${prefix}/tickets/T-7/review`);
+        expect(init?.method).toBe("GET");
+        expect((init?.headers as Record<string, string>).Authorization).toBe("Bearer secret");
+        return jsonResponse(200, reviewBody);
+      });
+
+      const client = new TicketmasterClient({
+        baseUrl: `http://127.0.0.1:4173${prefix}`,
+        token: "secret",
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+
+      const result = await client.getTicketReview("T-7");
+      expect(result).toEqual(reviewBody);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["", "/proxy/ticketmaster"])(
+    "decodes a null submission from getTicketReview for prefix %j",
+    async (prefix) => {
+      const reviewBody = {
+        ticket: { id: "T-8", state: "ready", objective: "Awaiting work" },
+        submission: null,
+      };
+      const fetchMock = vi.fn(async (url: URL, init?: RequestInit) => {
+        expect(url.toString()).toBe(`http://127.0.0.1:4173${prefix}/tickets/T-8/review`);
+        expect(init?.method).toBe("GET");
+        return jsonResponse(200, reviewBody);
+      });
+
+      const client = new TicketmasterClient({
+        baseUrl: `http://127.0.0.1:4173${prefix}`,
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+
+      const result = await client.getTicketReview("T-8");
+      expect(result.ticket.id).toBe("T-8");
+      expect(result.submission).toBeNull();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("posts accept and reject transitions with expected_submission_seq when provided", async () => {
+    const bodies: unknown[] = [];
+    const fetchMock = vi.fn(async (url: URL, init?: RequestInit) => {
+      expect(url.toString()).toBe("http://127.0.0.1:4173/tickets/T-7/transition");
+      expect(init?.method).toBe("POST");
+      bodies.push(JSON.parse(init?.body as string));
+      return jsonResponse(200, { events: [] });
+    });
+
+    const client = new TicketmasterClient({
+      baseUrl: "http://127.0.0.1:4173",
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    await client.transition("T-7", {
+      accept: { note: "looks good", actor: "P-1", expected_submission_seq: 11 },
+    });
+    await client.transition("T-7", {
+      reject: { reason: "needs edge cases", actor: "P-1", expected_submission_seq: 11 },
+    });
+
+    expect(bodies).toEqual([
+      { accept: { note: "looks good", actor: "P-1", expected_submission_seq: 11 } },
+      { reject: { reason: "needs edge cases", actor: "P-1", expected_submission_seq: 11 } },
+    ]);
+  });
+
+  it("omits expected_submission_seq from accept and reject payloads when absent", async () => {
+    const bodies: Array<Record<string, Record<string, unknown>>> = [];
+    const fetchMock = vi.fn(async (_url: URL, init?: RequestInit) => {
+      bodies.push(JSON.parse(init?.body as string) as Record<string, Record<string, unknown>>);
+      return jsonResponse(200, { events: [] });
+    });
+
+    const client = new TicketmasterClient({
+      baseUrl: "http://127.0.0.1:4173",
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    await client.transition("T-7", { accept: { note: null, actor: "P-1" } });
+    await client.transition("T-7", {
+      accept: { note: null, actor: "P-1", expected_submission_seq: undefined },
+    });
+    await client.transition("T-7", { reject: { reason: "not ready", actor: "P-1" } });
+
+    expect(bodies).toEqual([
+      { accept: { note: null, actor: "P-1" } },
+      { accept: { note: null, actor: "P-1" } },
+      { reject: { reason: "not ready", actor: "P-1" } },
+    ]);
+    for (const body of bodies) {
+      const payload = body.accept ?? body.reject;
+      expect(payload).toBeDefined();
+      expect(Object.prototype.hasOwnProperty.call(payload, "expected_submission_seq")).toBe(false);
+    }
+  });
+
+  it("throws TicketmasterApiError with status 409 and code conflict on stale transition", async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse(409, { error: "conflict", message: "submission changed (expected seq 11)" }),
+    );
+    const client = new TicketmasterClient({
+      baseUrl: "http://127.0.0.1:4173",
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    let caught: unknown;
+    try {
+      await client.transition("T-7", {
+        accept: { note: null, actor: "P-1", expected_submission_seq: 11 },
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(TicketmasterApiError);
+    expect(caught).toMatchObject({
+      status: 409,
+      code: "conflict",
+      message: "conflict: submission changed (expected seq 11)",
+    });
+  });
 });

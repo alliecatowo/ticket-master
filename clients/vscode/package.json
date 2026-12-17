@@ -111,7 +111,8 @@
     "build": "tsc --noEmit -p ./ && node esbuild.mjs",
     "watch": "tsc -w -p ./",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "test:live": "node test/live-activation-fixture.mjs"
   },
   "dependencies": {
     "@ticketmaster/client": "link:../ts"
