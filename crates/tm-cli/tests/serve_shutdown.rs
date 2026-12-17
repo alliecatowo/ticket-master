@@ -1112,18 +1112,30 @@ fn sigterm_with_blocked_worker_and_open_sse_exits_zero_within_bound() {
     );
     eprintln!("[SIGTERM blocked-worker] sse_eof={sse_eof_elapsed:?} total_exit={total_elapsed:?}");
 
-    // Restart server (`--no-workers`) and confirm durable SQLite state reads cleanly.
+    // Restart server (`--no-workers`) and confirm graceful SIGTERM cleanly cancelled the blocked
+    // worker, released its lease, returned the ticket to `ready`, and kept durable SQLite state
+    // consistent.
     let mut restarted = RunningServer::spawn(root, tm_home.path(), true, false);
     let (restart_ticket_status, ticket_after) =
         restarted.http_json("GET", &format!("/tickets/{ticket_id}"), None);
     assert_eq!(restart_ticket_status, 200);
     assert_eq!(ticket_after["id"].as_str(), Some(ticket_id.as_str()));
-    assert!(
-        matches!(ticket_after["state"].as_str(), Some("leased" | "running")),
-        "expected durable in-flight ticket state on restart, got {ticket_after}"
+    assert_eq!(
+        ticket_after["state"].as_str(),
+        Some("ready"),
+        "expected graceful SIGTERM to cancel the blocked worker and return ticket to ready, got {ticket_after}"
     );
     let (restart_state_status, state_after) = restarted.http_json("GET", "/state", None);
     assert_eq!(restart_state_status, 200);
+    let active_leases = state_after["leases"]
+        .as_array()
+        .expect("leases array after restart");
+    assert!(
+        !active_leases
+            .iter()
+            .any(|lease| lease["ticket"].as_str() == Some(ticket_id.as_str())),
+        "expected no active lease for {ticket_id} after graceful SIGTERM, got {active_leases:?}"
+    );
     assert!(
         state_after["head"].as_u64().unwrap_or(0) >= session_started_seq,
         "durable event head regressed: {state_after}"
