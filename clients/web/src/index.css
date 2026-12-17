@@ -890,6 +890,10 @@ kbd {
   font-size: 0.88rem;
 }
 
+.actions__error--banner {
+  margin: 0.45rem 0 0.6rem;
+}
+
 .actions__stale,
 .actions__notice {
   display: flex;

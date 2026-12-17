@@ -76,7 +76,7 @@ function findChrome(explicitBin) {
 }
 
 async function stopChild(proc) {
-  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  if (!proc || !proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
   const exited = new Promise((resolve) => proc.once("exit", resolve));
   try {
     proc.kill("SIGTERM");
@@ -100,78 +100,113 @@ async function launchTmServer(tmBin, webDir) {
     throw new Error(`Built web dist not found at ${webDir}; run pnpm -C clients/web build first.`);
   }
   const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), "tm-web-live-probe-"));
-  const token = crypto.randomBytes(24).toString("hex");
-  const tokenFile = path.join(projectDir, ".probe-token");
-  fs.writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
-
-  execFileSync(tmBin, ["init", "--fresh", "--no-index", projectDir], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-
-  const proc = spawn(
-    tmBin,
-    [
-      "--project",
-      projectDir,
-      "serve",
-      "--addr",
-      "127.0.0.1:0",
-      "--no-workers",
-      "--web-dir",
-      webDir,
-      "--token-file",
-      tokenFile,
-    ],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
-
-  let output = "";
-  const baseUrl = await new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error(`tm serve startup timeout. output:\n${output}`)),
-      15_000,
-    );
-    const onData = (chunk) => {
-      output += chunk.toString();
-      const match = output.match(/Serving the API at (http:\/\/127\.0\.0\.1:\d+)/);
-      if (match) {
-        clearTimeout(timer);
-        resolve(match[1]);
-      }
-    };
-    proc.stdout.on("data", onData);
-    proc.stderr.on("data", onData);
-    proc.once("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`tm serve exited early (${code}). output:\n${output}`));
-    });
-  });
-
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`${baseUrl}/health`);
-      if (res.ok) break;
-    } catch {
-      // retry
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-
-  const cliShow = (ticketId) => {
-    const raw = execFileSync(tmBin, ["--project", projectDir, "--json", "ticket", "show", ticketId], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    return JSON.parse(raw);
-  };
-
+  let child = null;
   const cleanup = async () => {
-    await stopChild(proc);
+    await stopChild(child);
     fs.rmSync(projectDir, { recursive: true, force: true });
   };
 
-  return { baseUrl, token, projectDir, cliShow, cleanup };
+  try {
+    const token = crypto.randomBytes(24).toString("hex");
+    const tokenFile = path.join(projectDir, ".probe-token");
+    fs.writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+
+    execFileSync(tmBin, ["init", "--fresh", "--no-index", projectDir], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    child = spawn(
+      tmBin,
+      [
+        "--project",
+        projectDir,
+        "serve",
+        "--addr",
+        "127.0.0.1:0",
+        "--no-workers",
+        "--web-dir",
+        webDir,
+        "--token-file",
+        tokenFile,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+
+    let output = "";
+    const baseUrl = await new Promise((resolve, reject) => {
+      const cleanupListeners = () => {
+        clearTimeout(timer);
+        child.stdout.off("data", onData);
+        child.stderr.off("data", onData);
+        child.off("error", onError);
+        child.off("exit", onExit);
+      };
+      const timer = setTimeout(() => {
+        cleanupListeners();
+        reject(new Error(`tm serve startup timeout. output:\n${output}`));
+      }, 15_000);
+      const onData = (chunk) => {
+        output += chunk.toString();
+        const match = output.match(/Serving the API at (http:\/\/127\.0\.0\.1:\d+)/);
+        if (match) {
+          cleanupListeners();
+          resolve(match[1]);
+        }
+      };
+      const onError = (err) => {
+        cleanupListeners();
+        reject(new Error(`tm serve failed to start: ${err.message}`));
+      };
+      const onExit = (code) => {
+        cleanupListeners();
+        reject(new Error(`tm serve exited early (${code}). output:\n${output}`));
+      };
+      child.stdout.on("data", onData);
+      child.stderr.on("data", onData);
+      child.once("error", onError);
+      child.once("exit", onExit);
+    });
+
+    const deadline = Date.now() + 10_000;
+    let healthy = false;
+    let lastHealthError = "";
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(`tm serve exited while waiting for /health. output:\n${output}`);
+      }
+      try {
+        const res = await fetch(`${baseUrl}/health`, {
+          headers: { authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          healthy = true;
+          break;
+        }
+        lastHealthError = `HTTP ${res.status}`;
+      } catch (err) {
+        lastHealthError = err instanceof Error ? err.message : String(err);
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (!healthy) {
+      throw new Error(
+        `tm serve /health timed out (${lastHealthError || "no response"}). output:\n${output}`,
+      );
+    }
+
+    const cliShow = (ticketId) => {
+      const raw = execFileSync(tmBin, ["--project", projectDir, "--json", "ticket", "show", ticketId], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      return JSON.parse(raw);
+    };
+
+    return { baseUrl, token, projectDir, cliShow, cleanup };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
 }
 
 async function api(baseUrl, token, method, route, body) {
@@ -253,6 +288,8 @@ class CdpSession {
     this.nextId = 1;
     this.pending = new Map();
     this.listeners = new Map();
+    this.closed = false;
+    this.closeReason = null;
     ws.addEventListener("message", (event) => {
       const msg = JSON.parse(String(event.data));
       if (msg.id && this.pending.has(msg.id)) {
@@ -265,6 +302,24 @@ class CdpSession {
         if (set) for (const fn of set) fn(msg.params);
       }
     });
+    ws.addEventListener("close", (event) => {
+      const detail = event?.code
+        ? `code ${event.code}${event.reason ? ` (${event.reason})` : ""}`
+        : "connection closed";
+      this.rejectAllPending(new Error(`CDP WebSocket closed unexpectedly: ${detail}`));
+    });
+    ws.addEventListener("error", () => {
+      this.rejectAllPending(new Error("CDP WebSocket encountered an error"));
+    });
+  }
+
+  rejectAllPending(err) {
+    this.closed = true;
+    if (!this.closeReason) this.closeReason = err;
+    for (const { reject } of this.pending.values()) {
+      reject(err);
+    }
+    this.pending.clear();
   }
 
   on(method, fn) {
@@ -273,10 +328,20 @@ class CdpSession {
   }
 
   send(method, params = {}) {
+    if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(
+        this.closeReason ?? new Error(`CDP WebSocket is not open (cannot send ${method})`),
+      );
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 
@@ -311,56 +376,113 @@ async function launchBrowser(explicitChromeBin) {
   const chrome = findChrome(explicitChromeBin);
   const isHeadlessShell = path.basename(chrome).includes("headless-shell");
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tm-web-chrome-"));
-  const flags = [
-    ...(isHeadlessShell ? [] : ["--headless=new"]),
-    "--disable-gpu",
-    "--no-sandbox",
-    "--remote-debugging-port=0",
-    `--user-data-dir=${userDataDir}`,
-    "about:blank",
-  ];
-  const proc = spawn(chrome, flags, { stdio: ["ignore", "pipe", "pipe"] });
-
-  let stderr = "";
-  const wsUrl = await new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error(`Chrome launch timeout. stderr:\n${stderr}`)),
-      15_000,
-    );
-    proc.stderr.on("data", (chunk) => {
-      stderr += chunk.toString();
-      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (match) {
-        clearTimeout(timer);
-        resolve(match[1]);
-      }
-    });
-    proc.once("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Chrome exited early (${code}). stderr:\n${stderr}`));
-    });
-  });
-
-  const debugOrigin = new URL(wsUrl);
-  const targets = await (await fetch(`http://${debugOrigin.host}/json/list`)).json();
-  const pageTarget = targets.find((t) => t.type === "page") ?? targets[0];
-  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve, { once: true });
-    ws.addEventListener("error", reject, { once: true });
-  });
-
-  const cdp = new CdpSession(ws);
+  let child = null;
+  let ws = null;
   const cleanup = async () => {
-    try {
-      ws.close();
-    } catch {
-      // ignore
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      ws = null;
     }
-    await stopChild(proc);
+    await stopChild(child);
     fs.rmSync(userDataDir, { recursive: true, force: true });
   };
-  return { cdp, cleanup };
+
+  try {
+    const flags = [
+      ...(isHeadlessShell ? [] : ["--headless=new"]),
+      "--disable-gpu",
+      "--no-sandbox",
+      "--remote-debugging-port=0",
+      `--user-data-dir=${userDataDir}`,
+      "about:blank",
+    ];
+    child = spawn(chrome, flags, { stdio: ["ignore", "pipe", "pipe"] });
+
+    let stderr = "";
+    const wsUrl = await new Promise((resolve, reject) => {
+      const cleanupListeners = () => {
+        clearTimeout(timer);
+        child.stderr.off("data", onData);
+        child.off("error", onError);
+        child.off("exit", onExit);
+      };
+      const timer = setTimeout(() => {
+        cleanupListeners();
+        reject(new Error(`Chrome launch timeout. stderr:\n${stderr}`));
+      }, 15_000);
+      const onData = (chunk) => {
+        stderr += chunk.toString();
+        const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (match) {
+          cleanupListeners();
+          resolve(match[1]);
+        }
+      };
+      const onError = (err) => {
+        cleanupListeners();
+        reject(new Error(`Chrome failed to start: ${err.message}`));
+      };
+      const onExit = (code) => {
+        cleanupListeners();
+        reject(new Error(`Chrome exited early (${code}). stderr:\n${stderr}`));
+      };
+      child.stderr.on("data", onData);
+      child.once("error", onError);
+      child.once("exit", onExit);
+    });
+
+    const debugOrigin = new URL(wsUrl);
+    const listRes = await fetch(`http://${debugOrigin.host}/json/list`);
+    if (!listRes.ok) {
+      throw new Error(`Chrome /json/list failed with HTTP ${listRes.status}`);
+    }
+    const targets = await listRes.json();
+    const pageTarget = targets.find((t) => t.type === "page") ?? targets[0];
+    if (!pageTarget?.webSocketDebuggerUrl) {
+      throw new Error(`No debuggable page target returned by Chrome: ${JSON.stringify(targets)}`);
+    }
+
+    ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        ws.removeEventListener("open", onOpen);
+        ws.removeEventListener("error", onError);
+        ws.removeEventListener("close", onClose);
+        reject(new Error("CDP WebSocket open timeout"));
+      }, 10_000);
+      const onOpen = () => {
+        clearTimeout(timer);
+        ws.removeEventListener("error", onError);
+        ws.removeEventListener("close", onClose);
+        resolve();
+      };
+      const onError = (err) => {
+        clearTimeout(timer);
+        ws.removeEventListener("open", onOpen);
+        ws.removeEventListener("close", onClose);
+        reject(err instanceof Error ? err : new Error("CDP WebSocket error during connect"));
+      };
+      const onClose = () => {
+        clearTimeout(timer);
+        ws.removeEventListener("open", onOpen);
+        ws.removeEventListener("error", onError);
+        reject(new Error("CDP WebSocket closed before open"));
+      };
+      ws.addEventListener("open", onOpen, { once: true });
+      ws.addEventListener("error", onError, { once: true });
+      ws.addEventListener("close", onClose, { once: true });
+    });
+
+    const cdp = new CdpSession(ws);
+    return { cdp, cleanup };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
 }
 
 function assert(cond, msg) {

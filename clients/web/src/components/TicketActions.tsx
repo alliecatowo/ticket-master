@@ -98,6 +98,7 @@ export function TicketActions({
   compact = false,
   expectedSubmissionSeq,
   reviewReady = true,
+  reviewError = null,
   hasNewerSubmission = false,
   movedOutOfReview = false,
   liveState,
@@ -112,6 +113,8 @@ export function TicketActions({
   expectedSubmissionSeq?: number;
   /** When `false` on a `submitted` ticket, Accept/Reject wait until `/review` loads. */
   reviewReady?: boolean;
+  /** Error message when the latest `/review` load or refresh failed. */
+  reviewError?: string | null;
   hasNewerSubmission?: boolean;
   movedOutOfReview?: boolean;
   liveState?: TicketState;
@@ -125,6 +128,7 @@ export function TicketActions({
   const { act, notify } = useTicketmaster();
   const [prevId, setPrevId] = useState(overview.id);
   const [prevState, setPrevState] = useState(overview.state);
+  const [prevSubmissionSeq, setPrevSubmissionSeq] = useState(expectedSubmissionSeq);
   const [mode, setMode] = useState<Mode>(null);
   const [text, setText] = useState("");
   const [draftSubmissionSeq, setDraftSubmissionSeq] = useState<number | undefined>(undefined);
@@ -135,31 +139,64 @@ export function TicketActions({
   const [draftNotice, setDraftNotice] = useState<string | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
 
-  // Reset synchronously on ticket switch or real state transition (never in a mount effect,
-  // which would race user clicks arriving before passive effects flush). Keep an open Send Back
-  // draft intact across transient state changes while `draftSubmissionSeq` is active.
+  // Reset synchronously on ticket switch or real state/submission replacement (never in a mount
+  // effect, which would race user clicks arriving before passive effects flush). While pinned on
+  // a `submitted` snapshot, `overview.state` and `expectedSubmissionSeq` stay stable across SSE
+  // flicker; they only change when a refresh (via banner or parent Retry) loads a new snapshot.
   if (prevId !== overview.id) {
     setPrevId(overview.id);
     setPrevState(overview.state);
+    setPrevSubmissionSeq(expectedSubmissionSeq);
     setMode(null);
     setText("");
     setDraftSubmissionSeq(undefined);
     setError(null);
     setConflict(null);
     setDraftNotice(null);
-  } else if (prevState !== overview.state) {
-    setPrevState(overview.state);
-    if (mode !== "reject") {
-      setMode(null);
-      setText("");
-      setDraftSubmissionSeq(undefined);
-      setError(null);
+  } else {
+    if (prevState !== overview.state) {
+      setPrevState(overview.state);
+      if (mode === "reject" && prevState === "submitted" && overview.state !== "submitted") {
+        setMode(null);
+        setText("");
+        setDraftSubmissionSeq(undefined);
+        setError(null);
+        setDraftNotice(
+          `Loaded latest state (${stateWord(overview.state)}). Your earlier send-back draft was cleared.`,
+        );
+      } else if (mode !== "reject") {
+        setMode(null);
+        setText("");
+        setDraftSubmissionSeq(undefined);
+        setError(null);
+      }
+    }
+    if (prevSubmissionSeq !== expectedSubmissionSeq) {
+      setPrevSubmissionSeq(expectedSubmissionSeq);
+      if (
+        mode === "reject" &&
+        overview.state === "submitted" &&
+        draftSubmissionSeq !== undefined &&
+        expectedSubmissionSeq !== undefined &&
+        expectedSubmissionSeq !== draftSubmissionSeq
+      ) {
+        setMode(null);
+        setText("");
+        setDraftSubmissionSeq(undefined);
+        setError(null);
+        setDraftNotice(
+          "Loaded the latest submission. Your earlier send-back draft was cleared — review this submission before deciding.",
+        );
+      }
     }
   }
 
   const choices = choicesFor(overview.state);
   const cancellable = showCancel && canCancel(overview.state);
   const reviewBlocked = overview.state === "submitted" && !reviewReady;
+  const reviewBlockedTitle = reviewError
+    ? "Refresh failed — retry loading the latest submission"
+    : "Loading submission review…";
   const refreshExplicit = onExplicitRefresh ?? onRefreshReview;
 
   useEffect(() => {
@@ -179,20 +216,26 @@ export function TicketActions({
     setRefreshing(true);
     setError(null);
     setConflict(null);
+    setDraftNotice(null);
     try {
       const fresh = await refreshExplicit();
+      if (!fresh) {
+        // Refresh failed (or was superseded): keep any open Send Back draft intact and do not
+        // claim success; the parent renders `reviewError` with a Retry affordance.
+        return;
+      }
       if (hadRejectDraft) {
         setMode(null);
         setText("");
         setDraftSubmissionSeq(undefined);
         setDraftNotice(
-          fresh && fresh.ticket.state !== "submitted"
+          fresh.ticket.state !== "submitted"
             ? `Loaded latest state (${stateWord(fresh.ticket.state)}). Your earlier send-back draft was cleared.`
             : "Loaded the latest submission. Your earlier send-back draft was cleared — review this submission before deciding.",
         );
-      } else {
-        setDraftNotice(null);
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setRefreshing(false);
     }
@@ -368,12 +411,13 @@ export function TicketActions({
   if (mode && PROMPT[mode]) {
     const prompt = PROMPT[mode]!;
     const empty = text.trim().length === 0;
+    const submitBlocked = mode === "reject" && reviewBlocked;
     return (
       <form
         className="actions actions--prompt"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!empty) void run(mode);
+          if (!empty && !submitBlocked) void run(mode);
         }}
       >
         {staleAndNotices}
@@ -389,19 +433,19 @@ export function TicketActions({
           placeholder={prompt.placeholder}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !empty) {
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !empty && !submitBlocked) {
               e.preventDefault();
               void run(mode);
             }
-            if (e.key === "Escape") closeForm();
+            if (e.key === "Escape" && pending === null && !refreshing) closeForm();
           }}
         />
         <div className="actions__row">
           <button
             type="submit"
             className={mode === "reject" ? "btn btn--danger" : "btn btn--primary"}
-            disabled={empty || pending !== null || refreshing}
-            title={empty ? "Say what should change first" : undefined}
+            disabled={empty || pending !== null || refreshing || submitBlocked}
+            title={submitBlocked ? reviewBlockedTitle : empty ? "Say what should change first" : undefined}
           >
             {pending === mode ? "Sending…" : prompt.send}
           </button>
@@ -441,7 +485,7 @@ export function TicketActions({
                 }
                 onClick={() => pick(choice)}
                 disabled={disabled}
-                title={isReviewChoice(choice) && reviewBlocked ? "Loading submission review…" : undefined}
+                title={isReviewChoice(choice) && reviewBlocked ? reviewBlockedTitle : undefined}
                 data-testid={`action-${choice}`}
               >
                 {keys && <kbd className="btn__key">{i + 1}</kbd>}

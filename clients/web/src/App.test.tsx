@@ -277,6 +277,54 @@ describe("App", () => {
     expect(within(card).getByTestId("action-reject")).toBeEnabled();
   });
 
+  it("blocks 1/2 keyboard hotkeys on TicketView while /review is loading and enables them once /review resolves", async () => {
+    let resolveReview!: (res: Response) => void;
+    reviewResponse = () =>
+      new Promise<Response>((resolve) => {
+        resolveReview = resolve;
+      });
+
+    renderAt("/ticket/T-2");
+    const acceptBtn = await screen.findByTestId("action-accept");
+    const rejectBtn = screen.getByTestId("action-reject");
+    expect(acceptBtn).toBeDisabled();
+    expect(rejectBtn).toBeDisabled();
+    expect(acceptBtn).toHaveAttribute("title", "Loading submission review…");
+
+    // Hotkeys 1 (Accept) and 2 (Reject) must be ignored while /review is loading.
+    fireEvent.keyDown(window, { key: "1" });
+    fireEvent.keyDown(window, { key: "2" });
+    expect(posts).toHaveLength(0);
+    expect(screen.queryByLabelText("What should the next attempt fix?")).toBeNull();
+
+    // Once /review resolves, 1 and 2 work and send expected_submission_seq.
+    resolveReview(json(reviews.get("T-2")));
+    await waitFor(() => expect(acceptBtn).toBeEnabled());
+    expect(rejectBtn).toBeEnabled();
+
+    fireEvent.keyDown(window, { key: "2" });
+    const field = screen.getByLabelText("What should the next attempt fix?");
+    expect(field).toBeInTheDocument();
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.queryByLabelText("What should the next attempt fix?")).toBeNull();
+
+    fireEvent.keyDown(window, { key: "1" });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toEqual({
+      accept: { note: null, actor: "human:web", expected_submission_seq: 10 },
+    });
+    await waitFor(() => expect(screen.getByTestId("action-reject")).toBeEnabled());
+
+    fireEvent.keyDown(window, { key: "2" });
+    const rejectField = screen.getByLabelText("What should the next attempt fix?");
+    fireEvent.change(rejectField, { target: { value: "missing edge-case test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send back" }));
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts[1].body).toEqual({
+      reject: { reason: "missing edge-case test", actor: "human:web", expected_submission_seq: 10 },
+    });
+  });
+
   it("renders only current submission evidence on ReviewView and separates other evidence (including adjacent lookalikes) on TicketView", async () => {
     const t2 = ticket({ id: "T-2", objective: "add a login page", state: "submitted", attempts: 2 });
     const oldEvidence = makeEvidence({
@@ -414,6 +462,121 @@ describe("App", () => {
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0].body).toEqual({
       accept: { note: null, actor: "human:web", expected_submission_seq: 20 },
+    });
+  });
+
+  it("preserves open Send Back draft and surfaces Retry alert when Load latest submission fails, then clears draft once Retry succeeds", async () => {
+    renderAt("/review");
+    const card = await screen.findByTestId("review-T-2");
+    await within(card).findByText("Added login page and session cookie.");
+    await waitFor(() => expect(pushEvent).not.toBeNull());
+    await waitFor(() => expect(within(card).getByTestId("action-reject")).toBeEnabled());
+
+    // Open Send Back form and type a draft bound to seq 10.
+    fireEvent.click(within(card).getByTestId("action-reject"));
+    const draftField = within(card).getByLabelText("What should the next attempt fix?");
+    fireEvent.change(draftField, { target: { value: "keep my draft for A" } });
+
+    // Background resubmit B (seq 20) arrives over SSE.
+    const t2Attempt2 = ticket({ id: "T-2", objective: "add a login page", state: "submitted", attempts: 2 });
+    const evidenceB = makeEvidence({ ticket: "T-2", artifact: "ART-B-00000022" });
+    reviews.set("T-2", {
+      ticket: t2Attempt2,
+      submission: {
+        seq: 20,
+        summary: "Second candidate after retry",
+        evidence: [evidenceB],
+      },
+    });
+    pushEvent!(event({ seq: 20, kind: "ticket.submitted", subject: "T-2", payload: { ticket: "T-2", summary: "Second candidate after retry" } }));
+
+    const banner = await within(card).findByTestId("review-stale-banner");
+
+    // Defer the failing refresh so we can also assert Escape cannot close the form while refreshing.
+    let resolveFailedRefresh!: (res: Response) => void;
+    reviewResponse = () =>
+      new Promise<Response>((resolve) => {
+        resolveFailedRefresh = resolve;
+      });
+
+    fireEvent.click(within(banner).getByRole("button", { name: "Load latest submission" }));
+    await waitFor(() => expect(within(banner).getByRole("button", { name: "Loading…" })).toBeDisabled());
+    fireEvent.keyDown(draftField, { key: "Escape" });
+    expect(within(card).getByLabelText("What should the next attempt fix?")).toHaveValue("keep my draft for A");
+
+    // Now fail GET /tickets/T-2/review with HTTP 500.
+    resolveFailedRefresh(json({ error: "internal", message: "backend unavailable" }, 500));
+
+    const errAlert = await within(card).findByTestId("review-error");
+    expect(errAlert).toHaveAttribute("role", "alert");
+    expect(errAlert).toHaveTextContent(/couldn't load submission review/i);
+    expect(within(errAlert).getByRole("button", { name: "Retry" })).toBeEnabled();
+
+    // Open draft MUST stay intact, false success notice MUST NOT appear, and pinned A stays visible.
+    expect(within(card).getByLabelText("What should the next attempt fix?")).toHaveValue("keep my draft for A");
+    expect(within(card).queryByTestId("review-draft-cleared")).toBeNull();
+    expect(within(card).getByTestId("submission-summary")).toHaveTextContent("Added login page and session cookie.");
+    const sendBtn = within(card).getByRole("button", { name: "Send back" });
+    expect(sendBtn).toBeDisabled();
+    expect(sendBtn).toHaveAttribute("title", expect.stringMatching(/refresh failed/i));
+
+    // Retrying once /review recovers loads B, clears the stale draft, and updates expected_submission_seq.
+    reviewResponse = null;
+    fireEvent.click(within(errAlert).getByRole("button", { name: "Retry" }));
+
+    await within(card).findByText("Second candidate after retry");
+    expect(within(card).queryByTestId("review-error")).toBeNull();
+    expect(within(card).queryByTestId("review-stale-banner")).toBeNull();
+    expect(within(card).getByTestId("submission-evidence")).toHaveTextContent("ART-B-00000022");
+    expect(within(card).queryByLabelText("What should the next attempt fix?")).toBeNull();
+    expect(within(card).getByTestId("review-draft-cleared")).toHaveTextContent(/earlier send-back draft was cleared/i);
+
+    fireEvent.click(within(card).getByTestId("action-accept"));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toEqual({
+      accept: { note: null, actor: "human:web", expected_submission_seq: 20 },
+    });
+  });
+
+  it("surfaces review-error + Retry on TicketView when auto-fetch fails after a prior review snapshot", async () => {
+    const t1Running = ticket({ id: "T-1", objective: "render the status view", state: "running", attempts: 1 });
+    snapshot = stateSnapshot({ head: 10, tickets: [t1Running] });
+    reviews.set("T-1", { ticket: t1Running, submission: null });
+
+    renderAt("/ticket/T-1");
+    await screen.findByText("Objective");
+    await waitFor(() => expect(pushEvent).not.toBeNull());
+    // Wait for initial non-submitted /review snapshot to settle.
+    await waitFor(() => expect(screen.queryByTestId("submission-card")).toBeNull());
+
+    // Fail the auto-fetch triggered when T-1 submits over SSE.
+    reviewResponse = () => json({ error: "internal", message: "transient 500" }, 500);
+    pushEvent!(event({ seq: 15, kind: "ticket.submitted", subject: "T-1", payload: { ticket: "T-1", summary: "T-1 submission" } }));
+    pushEvent!(event({ seq: 16, kind: "ticket.state_changed", subject: "T-1", payload: { ticket: "T-1", from: "running", to: "submitted" } }));
+
+    const errAlert = await screen.findByTestId("review-error");
+    expect(errAlert).toHaveAttribute("role", "alert");
+    expect(screen.getByTestId("action-accept")).toBeDisabled();
+    expect(screen.getByTestId("action-accept")).toHaveAttribute("title", expect.stringMatching(/refresh failed/i));
+
+    // Recover /review and click Retry: submission loads and Accept uses seq 15.
+    const t1Submitted = ticket({ id: "T-1", objective: "render the status view", state: "submitted", attempts: 1 });
+    const t1Ev = makeEvidence({ ticket: "T-1", artifact: "ART-T1-0000015" });
+    reviews.set("T-1", {
+      ticket: t1Submitted,
+      submission: { seq: 15, summary: "T-1 submission", evidence: [t1Ev] },
+    });
+    reviewResponse = null;
+
+    fireEvent.click(within(errAlert).getByRole("button", { name: "Retry" }));
+    await screen.findByText("T-1 submission");
+    expect(screen.queryByTestId("review-error")).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("action-accept")).toBeEnabled());
+
+    fireEvent.click(screen.getByTestId("action-accept"));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toEqual({
+      accept: { note: null, actor: "human:web", expected_submission_seq: 15 },
     });
   });
 

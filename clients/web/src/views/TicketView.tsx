@@ -32,6 +32,7 @@ export function TicketView() {
     loading: reviewLoading,
     error: reviewError,
     pinned,
+    leftReviewAheadOfLive,
     ready: reviewReady,
     hasNewerSubmission,
     movedOutOfReview,
@@ -41,11 +42,8 @@ export function TicketView() {
 
   // While pinned on a `submitted` review, keep action controls bound to the pinned snapshot so
   // background flicker does not drop an open draft. Also prefer a freshly refreshed non-submitted
-  // review snapshot when it already knows the ticket left `submitted` ahead of SSE.
-  const actionTicket =
-    review && (pinned || (review.ticket.state !== "submitted" && ticket?.state === "submitted"))
-      ? review.ticket
-      : ticket;
+  // review snapshot when it already observed the ticket leave `submitted` ahead of SSE.
+  const actionTicket = review && (pinned || leftReviewAheadOfLive) ? review.ticket : ticket;
   const actionOverview = useMemo(
     () => (actionTicket ? overviewOf(actionTicket, store, now) : undefined),
     [actionTicket, store, now],
@@ -75,7 +73,8 @@ export function TicketView() {
   const showSubmissionCard =
     submission !== null ||
     overview.state === "submitted" ||
-    (review === null && (reviewLoading || reviewError !== null || overview.submission !== null));
+    reviewError !== null ||
+    (review === null && (reviewLoading || overview.submission !== null));
 
   return (
     <section className="page" data-testid="ticket-view">
@@ -99,6 +98,7 @@ export function TicketView() {
         overview={actionOverview}
         expectedSubmissionSeq={submission?.seq}
         reviewReady={reviewReady}
+        reviewError={reviewError}
         hasNewerSubmission={hasNewerSubmission}
         movedOutOfReview={movedOutOfReview}
         liveState={ticket.state}
@@ -116,41 +116,51 @@ export function TicketView() {
             <Card title="Submission" testId="submission-card">
               {reviewLoading && !review ? (
                 <p className="hint">Loading submission…</p>
-              ) : reviewError && !review ? (
-                <div className="actions__error" role="alert">
-                  Couldn't load submission review: {reviewError}{" "}
-                  <button type="button" className="banner__retry" onClick={() => void refresh()}>
-                    Retry
-                  </button>
-                </div>
-              ) : submission ? (
-                <>
-                  {submission.summary ? (
-                    <p className="prose" data-testid="submission-summary">
-                      {submission.summary}
-                    </p>
-                  ) : (
-                    <p className="hint">No summary recorded.</p>
-                  )}
-                  {currentEvidence.length > 0 ? (
-                    <ul className="evidence" data-testid="submission-evidence">
-                      {currentEvidence.map((e, i) => (
-                        <li key={`${e.artifact}-${i}`}>
-                          <span className="chip">{e.kind}</span>
-                          <code>{e.artifact}</code>
-                          <span className="evidence__summary">{e.summary}</span>
-                          <span className="muted">by {e.produced_by}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="hint" data-testid="submission-evidence">
-                      No evidence linked to this submission.
-                    </p>
-                  )}
-                </>
               ) : (
-                <p className="hint">No submission recorded.</p>
+                <>
+                  {reviewError && (
+                    <div className="actions__error actions__error--banner" role="alert" data-testid="review-error">
+                      Couldn't load submission review: {reviewError}{" "}
+                      <button
+                        type="button"
+                        className="banner__retry"
+                        onClick={() => void refresh()}
+                        disabled={reviewLoading}
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
+                  {submission ? (
+                    <>
+                      {submission.summary ? (
+                        <p className="prose" data-testid="submission-summary">
+                          {submission.summary}
+                        </p>
+                      ) : (
+                        <p className="hint">No summary recorded.</p>
+                      )}
+                      {currentEvidence.length > 0 ? (
+                        <ul className="evidence" data-testid="submission-evidence">
+                          {currentEvidence.map((e, i) => (
+                            <li key={`${e.artifact}-${i}`}>
+                              <span className="chip">{e.kind}</span>
+                              <code>{e.artifact}</code>
+                              <span className="evidence__summary">{e.summary}</span>
+                              <span className="muted">by {e.produced_by}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="hint" data-testid="submission-evidence">
+                          No evidence linked to this submission.
+                        </p>
+                      )}
+                    </>
+                  ) : !reviewError ? (
+                    <p className="hint">No submission recorded.</p>
+                  ) : null}
+                </>
               )}
             </Card>
           )}
@@ -323,6 +333,7 @@ function ActionPanel({
   overview,
   expectedSubmissionSeq,
   reviewReady,
+  reviewError,
   hasNewerSubmission,
   movedOutOfReview,
   liveState,
@@ -332,6 +343,7 @@ function ActionPanel({
   overview: TicketOverview;
   expectedSubmissionSeq?: number;
   reviewReady: boolean;
+  reviewError: string | null;
   hasNewerSubmission: boolean;
   movedOutOfReview: boolean;
   liveState: TicketState;
@@ -352,10 +364,12 @@ function ActionPanel({
         </div>
       ) : null}
       <TicketActions
+        key={overview.id}
         overview={overview}
         keys={hasChoices}
         expectedSubmissionSeq={expectedSubmissionSeq}
         reviewReady={reviewReady}
+        reviewError={reviewError}
         hasNewerSubmission={hasNewerSubmission}
         movedOutOfReview={movedOutOfReview}
         liveState={liveState}

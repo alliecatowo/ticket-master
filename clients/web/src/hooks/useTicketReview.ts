@@ -17,6 +17,11 @@ export interface TicketReviewState {
   error: string | null;
   /** True while a `submitted` review snapshot is pinned against silent background swaps. */
   pinned: boolean;
+  /**
+   * True when a refreshed `/review` snapshot already observed this ticket leave `submitted`
+   * ahead of SSE catching up, with no newer submission observed since.
+   */
+  leftReviewAheadOfLive: boolean;
   /** True once `/review` has loaded without error and is not currently refreshing. */
   ready: boolean;
   /** True when SSE has observed a `ticket.submitted` strictly newer than the pinned snapshot. */
@@ -55,6 +60,7 @@ export function useTicketReview(
   const [loading, setLoading] = useState<boolean>(Boolean(ticketId && enabled));
   const [error, setError] = useState<string | null>(null);
   const [pinned, setPinned] = useState<boolean>(false);
+  const [reviewAheadOfLive, setReviewAheadOfLive] = useState<boolean>(false);
   const [decidedSeq, setDecidedSeq] = useState<number | null>(null);
 
   // Reset synchronously during render when switching tickets so no stale review bleeds across.
@@ -64,12 +70,20 @@ export function useTicketReview(
     setLoading(Boolean(ticketId && enabled));
     setError(null);
     setPinned(false);
+    setReviewAheadOfLive(false);
     setDecidedSeq(null);
   }
+
+  const liveTicket = ticketId ? store.tickets.get(ticketId) : undefined;
+  const liveState = liveTicket?.state;
+  const liveSubmissionSeq = ticketId ? store.activity.get(ticketId)?.submissionSeq : undefined;
 
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
   const activeTicketRef = useRef<TicketId | undefined>(ticketId);
+  activeTicketRef.current = ticketId;
+  const liveStateRef = useRef(liveState);
+  liveStateRef.current = liveState;
   const lastAutoFetchKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -84,8 +98,10 @@ export function useTicketReview(
       targetId: TicketId,
       opts?: { clearDecided?: boolean },
     ): Promise<TicketReview | null> => {
+      if (!mountedRef.current || activeTicketRef.current !== targetId) {
+        return null;
+      }
       const reqSeq = ++requestSeqRef.current;
-      activeTicketRef.current = targetId;
       setLoading(true);
       setError(null);
       try {
@@ -99,6 +115,9 @@ export function useTicketReview(
         }
         setReview(fresh);
         setPinned(fresh.ticket.state === "submitted");
+        setReviewAheadOfLive(
+          fresh.ticket.state !== "submitted" && liveStateRef.current === "submitted",
+        );
         if (opts?.clearDecided) {
           setDecidedSeq(null);
         }
@@ -123,7 +142,6 @@ export function useTicketReview(
 
   // Initial load on mount, ticket change, or when enabled turns true.
   useEffect(() => {
-    activeTicketRef.current = ticketId;
     lastAutoFetchKeyRef.current = null;
     if (!ticketId || !enabled) {
       setLoading(false);
@@ -136,10 +154,6 @@ export function useTicketReview(
     };
   }, [ticketId, enabled, fetchReview]);
 
-  const liveTicket = ticketId ? store.tickets.get(ticketId) : undefined;
-  const liveState = liveTicket?.state;
-  const liveSubmissionSeq = ticketId ? store.activity.get(ticketId)?.submissionSeq : undefined;
-
   // Auto-fetch ONLY when NOT pinned (e.g., watching a running ticket on TicketView that just
   // submitted, or a later attempt arriving after this tab's own decision). Never auto-swap
   // while a `submitted` review snapshot is pinned.
@@ -151,7 +165,10 @@ export function useTicketReview(
     const newerSubmissionArrived =
       liveSubmissionSeq !== undefined && liveSubmissionSeq > minNewSeq;
     const enteredSubmittedWithoutSeq =
-      liveState === "submitted" && review.ticket.state !== "submitted" && decidedSeq === null;
+      liveState === "submitted" &&
+      review.ticket.state !== "submitted" &&
+      !reviewAheadOfLive &&
+      decidedSeq === null;
     if (!newerSubmissionArrived && !enteredSubmittedWithoutSeq) return;
     const autoKey = `${ticketId}:${liveState ?? ""}:${liveSubmissionSeq ?? ""}`;
     if (lastAutoFetchKeyRef.current === autoKey) return;
@@ -163,6 +180,7 @@ export function useTicketReview(
     pinned,
     loading,
     review,
+    reviewAheadOfLive,
     decidedSeq,
     liveState,
     liveSubmissionSeq,
@@ -170,7 +188,7 @@ export function useTicketReview(
   ]);
 
   const refresh = useCallback(async (): Promise<TicketReview | null> => {
-    if (!ticketId) return null;
+    if (!ticketId || activeTicketRef.current !== ticketId) return null;
     lastAutoFetchKeyRef.current = null;
     return fetchReview(ticketId, { clearDecided: true });
   }, [ticketId, fetchReview]);
@@ -192,13 +210,28 @@ export function useTicketReview(
     !hasNewerSubmission &&
     liveState !== undefined &&
     liveState !== "submitted";
-  const ready = !loading && currentReview !== null && error === null;
+  const newerSubmissionOvertookReview =
+    liveSubmissionSeq !== undefined && liveSubmissionSeq > (reviewedSeq ?? 0);
+  const leftReviewAheadOfLive =
+    reviewAheadOfLive &&
+    !loading &&
+    error === null &&
+    currentReview !== null &&
+    currentReview.ticket.state !== "submitted" &&
+    liveState === "submitted" &&
+    !newerSubmissionOvertookReview;
+  const ready =
+    !loading &&
+    currentReview !== null &&
+    error === null &&
+    (liveState !== "submitted" || currentReview.ticket.state === "submitted");
 
   return {
     review: currentReview,
     loading,
     error,
     pinned,
+    leftReviewAheadOfLive,
     ready,
     hasNewerSubmission,
     movedOutOfReview,

@@ -152,6 +152,14 @@ function ReviewCard({ id, onUnpin }: { id: TicketId; onUnpin: (id: TicketId) => 
     [displayTicket, store, now],
   );
 
+  const handleExplicitRefresh = useCallback(async () => {
+    const fresh = await refresh();
+    if (fresh && fresh.ticket.state !== "submitted") {
+      onUnpin(id);
+    }
+    return fresh;
+  }, [refresh, onUnpin, id]);
+
   if (!overview) return null;
 
   const submission = review?.submission ?? null;
@@ -175,38 +183,48 @@ function ReviewCard({ id, onUnpin }: { id: TicketId; onUnpin: (id: TicketId) => 
         <p className="review__summary">
           <span className="muted">Loading submission…</span>
         </p>
-      ) : error && !review ? (
-        <div className="actions__error" role="alert">
-          Couldn't load submission review: {error}{" "}
-          <button type="button" className="banner__retry" onClick={() => void refresh()}>
-            Retry
-          </button>
-        </div>
-      ) : submission ? (
-        <>
-          <p className="review__summary" data-testid="submission-summary">
-            {submission.summary || <span className="muted">No summary.</span>}
-          </p>
-          {submission.evidence.length > 0 ? (
-            <ul className="evidence evidence--inline" data-testid="submission-evidence">
-              {submission.evidence.map((e, i) => (
-                <li key={`${e.artifact}-${i}`}>
-                  <span className="chip">{e.kind}</span>
-                  <code>{e.artifact}</code>
-                  <span className="evidence__summary">{e.summary}</span>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="hint" data-testid="submission-evidence">
-              No evidence linked to this submission.
-            </p>
-          )}
-        </>
       ) : (
-        <p className="review__summary">
-          <span className="muted">No submission recorded.</span>
-        </p>
+        <>
+          {error && (
+            <div className="actions__error actions__error--banner" role="alert" data-testid="review-error">
+              Couldn't load submission review: {error}{" "}
+              <button
+                type="button"
+                className="banner__retry"
+                onClick={() => void handleExplicitRefresh()}
+                disabled={loading}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+          {submission ? (
+            <>
+              <p className="review__summary" data-testid="submission-summary">
+                {submission.summary || <span className="muted">No summary.</span>}
+              </p>
+              {submission.evidence.length > 0 ? (
+                <ul className="evidence evidence--inline" data-testid="submission-evidence">
+                  {submission.evidence.map((e, i) => (
+                    <li key={`${e.artifact}-${i}`}>
+                      <span className="chip">{e.kind}</span>
+                      <code>{e.artifact}</code>
+                      <span className="evidence__summary">{e.summary}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="hint" data-testid="submission-evidence">
+                  No evidence linked to this submission.
+                </p>
+              )}
+            </>
+          ) : !error ? (
+            <p className="review__summary">
+              <span className="muted">No submission recorded.</span>
+            </p>
+          ) : null}
+        </>
       )}
 
       <details className="review__objective">
@@ -220,17 +238,12 @@ function ReviewCard({ id, onUnpin }: { id: TicketId; onUnpin: (id: TicketId) => 
         compact
         expectedSubmissionSeq={submission?.seq}
         reviewReady={ready}
+        reviewError={error}
         hasNewerSubmission={hasNewerSubmission}
         movedOutOfReview={movedOutOfReview}
         liveState={liveTicket?.state}
         onRefreshReview={refresh}
-        onExplicitRefresh={async () => {
-          const fresh = await refresh();
-          if (fresh && fresh.ticket.state !== "submitted") {
-            onUnpin(id);
-          }
-          return fresh;
-        }}
+        onExplicitRefresh={handleExplicitRefresh}
         onActionSuccess={() => {
           clearStaleOnSuccess();
           onUnpin(id);
