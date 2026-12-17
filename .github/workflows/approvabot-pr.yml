@@ -120,7 +120,8 @@ jobs:
                   conn.request("GET" if data is None else "POST", "/repos/alliecatowo/ticket-master" + path,
                                body=None if data is None else json.dumps(data).encode(), headers=headers)
                   response = conn.getresponse()
-                  require(response.status == (200 if data is None else 201))
+                  # GitHub returns 200 for both reads and Create a review for a pull request.
+                  require(response.status == 200)
                   require('rel="next"' not in (response.getheader("Link") or ""))
                   raw = response.read(2097153)
                   require(len(raw) <= 2097152)

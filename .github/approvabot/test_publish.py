@@ -1,6 +1,9 @@
 """Offline publisher checks. The inline script is tested with every GitHub call replaced."""
 
 import base64
+import http.client
+import json
+import os
 from copy import deepcopy
 from pathlib import Path
 from textwrap import dedent
@@ -18,6 +21,7 @@ class TestPublisher(unittest.TestCase):
         self.enterContext(patch("socket.socket", side_effect=AssertionError("No network")))
         self.script = {"__name__": "test"}
         exec(compile(SCRIPT, "<publisher>", "exec"), self.script)
+        self.transport = self.script["api"]
         self.script["api"] = self.api
         self.reviews = []
         self.jobs = deepcopy(JOBS)
@@ -44,6 +48,27 @@ class TestPublisher(unittest.TestCase):
             "/actions/runs/10": RUN,
             "/actions/runs/10/jobs?per_page=100": {"jobs": self.jobs},
         }[path]
+
+    def test_create_review_http_contract(self):
+        # Exercise the real HTTP adapter, with only the socket-facing connection replaced.
+        with patch.dict(os.environ, PUBLISH_TOKEN="offline"), patch.object(http.client, "HTTPSConnection") as tls:
+            conn = tls.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+            response.getheader.return_value = None
+            for event, state in (("COMMENT", "COMMENTED"), ("APPROVE", "APPROVED")):
+                payload = {"event": event, "commit_id": HEAD, "body": "Fixture"}
+                reply = {"state": state, "commit_id": HEAD, "user": {"login": "github-actions[bot]"}}
+                response.read.return_value = json.dumps(reply).encode()
+                self.assertEqual(self.transport("/pulls/9/reviews", payload), reply)
+                request = conn.request.call_args
+                self.assertEqual(request.args, ("POST", "/repos/alliecatowo/ticket-master/pulls/9/reviews"))
+                self.assertEqual(json.loads(request.kwargs["body"]), payload)
+            for status in (302, 403, 422, 500):
+                response.status = status
+                self.assertRaises(ValueError, self.transport, "/pulls/9/reviews", payload)
+            self.assertEqual(conn.request.call_count, 6)
+            self.assertEqual(conn.close.call_count, 6)
 
     def test_exact_clean_and_idempotent(self):
         self.script["publish"](self.env)
