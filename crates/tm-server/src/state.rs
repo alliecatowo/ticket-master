@@ -108,6 +108,10 @@ pub struct AppState {
     /// The harness epoch registry backing `GET /harness`. `None` when unwired, same convention
     /// as `providers`.
     pub harness: Option<Arc<tm_harness::EpochRegistry>>,
+    /// Broadcast shutdown flag observed by the event poller, open SSE streams, and pending
+    /// approval waiters. Held as a `watch::Sender<bool>` (cheaply cloneable) so every clone of
+    /// `AppState` shares the same shutdown signal.
+    pub(crate) shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 impl AppState {
@@ -129,6 +133,7 @@ impl AppState {
         )?);
         let db_path = config.state_dir.join("project.db");
         let events = Arc::new(EventLog::open_with_clock(&db_path, clock.clone())?);
+        let (shutdown, _shutdown_rx) = tokio::sync::watch::channel(false);
         Ok(AppState {
             store,
             events,
@@ -141,7 +146,37 @@ impl AppState {
             ids,
             providers: None,
             harness: None,
+            shutdown,
         })
+    }
+
+    /// Signal that the server is shutting down.
+    ///
+    /// Idempotent: every active subscriber (the broadcast poller, open SSE streams, and pending
+    /// approval waiters) wakes immediately, and any subscriber created afterward observes `true`
+    /// right away via [`tokio::sync::watch::Receiver::wait_for`] or [`Self::is_shutting_down`].
+    pub fn signal_shutdown(&self) {
+        self.shutdown.send_if_modified(|stopped| {
+            if *stopped {
+                false
+            } else {
+                *stopped = true;
+                true
+            }
+        });
+    }
+
+    /// Subscribe to the server's shutdown signal.
+    ///
+    /// Callers should await `rx.wait_for(|&stopped| stopped)` rather than bare `rx.changed()` so
+    /// a shutdown signaled before subscribing is never missed.
+    pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    /// True once [`Self::signal_shutdown`] has been called on this server state.
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown.borrow()
     }
 
     /// Spawn the background task that turns `store`'s commits into `broadcaster` publishes.
@@ -151,13 +186,17 @@ impl AppState {
     /// `events.head()` at spawn time, and on each tick calls
     /// `events.read_from(last_seq + 1, page_size)`, publishing each event to `broadcaster` in
     /// `seq` order and advancing `last_seq` to the last one published, before sleeping
-    /// `config.broadcast_poll_interval`. Runs until `self` (specifically `events`) is dropped;
-    /// callers keep the returned `JoinHandle` only to abort it on shutdown.
+    /// `config.broadcast_poll_interval`. Exits cleanly as soon as [`Self::signal_shutdown`] is
+    /// called (even if called before the task starts or while sleeping between polls).
     pub fn spawn_broadcast_poller(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let state = Arc::clone(self);
         tokio::spawn(async move {
             let page_size = state.config.sse_replay_page_size;
             let poll_interval = state.config.broadcast_poll_interval;
+            let mut shutdown_rx = state.subscribe_shutdown();
+            if *shutdown_rx.borrow() {
+                return;
+            }
             let mut last_seq = match state.events.head() {
                 Ok(head) => head,
                 Err(e) => {
@@ -170,6 +209,9 @@ impl AppState {
             };
 
             loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 match state.events.read_from(last_seq + 1, page_size) {
                     Ok(events) => {
                         for event in events {
@@ -182,7 +224,11 @@ impl AppState {
                     }
                 }
 
-                tokio::time::sleep(poll_interval).await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.wait_for(|&stopped| stopped) => break,
+                    _ = tokio::time::sleep(poll_interval) => {}
+                }
             }
         })
     }
@@ -499,5 +545,55 @@ mod tests {
             workers: false,
         };
         assert!(config.requires_auth());
+    }
+
+    #[tokio::test]
+    async fn broadcast_poller_exits_promptly_on_signal_shutdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ServerConfig {
+            project_root: dir.path().to_path_buf(),
+            state_dir: dir.path().join(".tm"),
+            bind_addr: "127.0.0.1:0".parse().expect("loopback addr"),
+            token: None,
+            presence_ttl_seconds: 60,
+            broadcast_poll_interval: Duration::from_secs(60),
+            sse_replay_page_size: 100,
+            sse_keep_alive: Duration::from_secs(15),
+            workers: false,
+        };
+        let state = Arc::new(
+            AppState::open(
+                config,
+                Arc::new(tm_types::FixedClock::epoch()),
+                Arc::new(tm_types::CounterIds::new()),
+            )
+            .expect("open state"),
+        );
+
+        assert!(!state.is_shutting_down());
+        let poller = state.spawn_broadcast_poller();
+        tokio::task::yield_now().await;
+
+        state.signal_shutdown();
+        assert!(state.is_shutting_down());
+        // Calling signal_shutdown again is idempotent and late subscribers see true immediately.
+        state.signal_shutdown();
+        let mut late_rx = state.subscribe_shutdown();
+        tokio::time::timeout(Duration::from_secs(1), late_rx.wait_for(|&stopped| stopped))
+            .await
+            .expect("late subscriber should observe shutdown immediately")
+            .expect("sender still alive");
+
+        tokio::time::timeout(Duration::from_secs(1), poller)
+            .await
+            .expect("poller should exit promptly on shutdown without waiting for poll_interval")
+            .expect("poller should not panic");
+
+        // A poller spawned after shutdown is already signaled exits immediately too.
+        let late_poller = state.spawn_broadcast_poller();
+        tokio::time::timeout(Duration::from_secs(1), late_poller)
+            .await
+            .expect("poller spawned after shutdown should exit immediately")
+            .expect("late poller should not panic");
     }
 }

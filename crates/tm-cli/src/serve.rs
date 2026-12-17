@@ -18,9 +18,18 @@ const WEB_PREFIX: &str = "/app";
 /// How often `tm serve`'s workers look for ready tickets.
 const WORKER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Maximum time `tm serve` waits for open HTTP/SSE streams, the broadcast poller, and background
+/// workers to drain cleanly after the first shutdown signal before aborting remaining tasks.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Brief ceiling when waiting for an already-aborted async task to drop its state handles before
+/// `AppState` is dropped on exit.
+const ABORT_SETTLE_GRACE: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Run `tm serve`: bind `tm-server`'s axum router to `args.addr` (default: loopback, ephemeral
 /// port), serve the web client at `/app/` when it's built, work tickets in the background unless
-/// `--no-workers`, print the URL, and shut down cleanly on ctrl-c.
+/// `--no-workers`, print the URL, and shut down cleanly within a bounded grace period on
+/// `SIGTERM` or `SIGINT`.
 pub async fn serve(
     args: &ServeArgs,
     project: Arc<Project>,
@@ -28,13 +37,19 @@ pub async fn serve(
 ) -> tm_types::Result<()> {
     let bind_addr = parse_bind_addr(args.addr.as_deref())?;
 
+    // Install OS signal handlers eagerly before binding the listener or printing the ready
+    // banner so a `SIGTERM`/`SIGINT` arriving immediately after startup is never lost to a
+    // registration race.
+    let mut signals = ShutdownSignals::install()?;
+
     // Started before the config is built so `/health` and `/state` report whether workers are
     // actually running, not just whether `--no-workers` was left off.
     let workers = if args.no_workers {
         None
     } else {
-        match crate::sched::spawn_background_runner(Arc::clone(&project), WORKER_INTERVAL) {
-            Ok(handle) => Some(handle),
+        match crate::sched::spawn_background_runner_stoppable(Arc::clone(&project), WORKER_INTERVAL)
+        {
+            Ok(runner) => Some(runner),
             Err(e) => {
                 renderer.note(&format!(
                     "Couldn't start working tickets: {e}. You can still create and review them."
@@ -66,7 +81,7 @@ pub async fn serve(
         project.ids.clone(),
     )?);
 
-    let _poller = state.spawn_broadcast_poller();
+    let mut poller = state.spawn_broadcast_poller();
 
     // Every request needs the operator bearer token, loopback included. It lives in a 0600 file
     // under the state dir (never printed) so the `tm` tooling and the user can read it, and the
@@ -84,6 +99,15 @@ pub async fn serve(
     let listener = TcpListener::bind(bind_addr).await?;
     let resolved_addr = listener.local_addr()?;
     let base = format!("http://{resolved_addr}");
+
+    let (http_shutdown_tx, http_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut http_handle = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = http_shutdown_rx.await;
+            })
+            .await
+    });
 
     if !renderer.is_quiet() {
         renderer.note(&format!("Serving the API at {base}"));
@@ -124,14 +148,52 @@ pub async fn serve(
         }
     }
 
-    let served = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
-    if let Some(workers) = workers {
-        workers.abort();
-    }
-    served?;
-    Ok(())
+    let served = tokio::select! {
+        sig = signals.recv() => {
+            if !renderer.is_quiet() {
+                renderer.note(&format!("Received {sig}; shutting down..."));
+            }
+
+            // Signal all three subsystems simultaneously so open SSE streams, pending approvals,
+            // the broadcast poller, and the worker loop unwind in parallel.
+            state.signal_shutdown();
+            if let Some(workers) = workers.as_ref() {
+                workers.begin_shutdown();
+            }
+            let _ = http_shutdown_tx.send(());
+
+            drain_subsystems(
+                &mut http_handle,
+                &mut poller,
+                workers,
+                signals.recv(),
+                SHUTDOWN_GRACE,
+                renderer,
+            )
+            .await
+        }
+        res = &mut http_handle => {
+            // The HTTP server stopped before any shutdown signal arrived: tear down the
+            // remaining background subsystems cleanly before propagating the outcome.
+            state.signal_shutdown();
+            if let Some(workers) = workers.as_ref() {
+                workers.begin_shutdown();
+            }
+            drain_background_subsystems(&mut poller, workers, SHUTDOWN_GRACE).await;
+            match res {
+                Ok(io_res) => io_res.map_err(tm_types::TmError::from),
+                Err(err) => Err(tm_types::TmError::Io(format!(
+                    "HTTP server task failed: {err}"
+                ))),
+            }
+        }
+    };
+
+    // Explicitly release `EventHub` and SQLite handles before returning `Ok(())` so any remaining
+    // SSE bridge threads wake and close cleanly prior to process exit.
+    drop(state);
+    drop(project);
+    served
 }
 
 /// The API router plus, when a web client build exists, `/app/` and a `/` redirect to it. The
@@ -273,10 +335,212 @@ fn web_client_dir_from(
         .find(|dir| dir.join("index.html").is_file())
 }
 
-/// Wait for ctrl-c signal. Ignores errors installing the handler; graceful shutdown fails
-/// silently if signal handling isn't available (e.g., on platforms without signals).
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+/// Eagerly installed OS shutdown signals (`SIGTERM` + `SIGINT` on Unix, `ctrl_c` elsewhere).
+struct ShutdownSignals {
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    #[cfg(unix)]
+    fn install() -> tm_types::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        let sigterm = signal(SignalKind::terminate())
+            .map_err(|e| tm_types::TmError::Io(format!("installing SIGTERM handler: {e}")))?;
+        let sigint = signal(SignalKind::interrupt())
+            .map_err(|e| tm_types::TmError::Io(format!("installing SIGINT handler: {e}")))?;
+        Ok(ShutdownSignals { sigterm, sigint })
+    }
+
+    #[cfg(not(unix))]
+    fn install() -> tm_types::Result<Self> {
+        Ok(ShutdownSignals {})
+    }
+
+    #[cfg(unix)]
+    async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.sigterm.recv() => "SIGTERM",
+            _ = self.sigint.recv() => "SIGINT",
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn recv(&mut self) -> &'static str {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
+    }
+}
+
+/// Wait in parallel for the HTTP server, broadcast poller, and optional background worker runner
+/// to drain within `grace`, racing against `second_signal` for immediate abort.
+async fn drain_subsystems<F>(
+    http_handle: &mut tokio::task::JoinHandle<std::io::Result<()>>,
+    poller: &mut tokio::task::JoinHandle<()>,
+    mut workers: Option<crate::sched::BackgroundRunner>,
+    second_signal: F,
+    grace: std::time::Duration,
+    renderer: &Renderer,
+) -> tm_types::Result<()>
+where
+    F: std::future::Future<Output = &'static str>,
+{
+    let mut http_result: Option<tm_types::Result<()>> = None;
+    let mut http_done = false;
+    let mut poller_done = false;
+    let mut workers_done = workers.is_none();
+
+    let mut forced_by_signal = false;
+    let mut timed_out = false;
+
+    {
+        let mut workers_fut = std::pin::pin!(async {
+            if let Some(runner) = workers.as_mut() {
+                let _ = runner.wait_until_stopped().await;
+            }
+        });
+        let grace_timer = tokio::time::sleep(grace);
+        tokio::pin!(grace_timer);
+        tokio::pin!(second_signal);
+
+        while !(http_done && poller_done && workers_done) {
+            tokio::select! {
+                biased;
+                _ = &mut second_signal => {
+                    forced_by_signal = true;
+                    break;
+                }
+                res = &mut *http_handle, if !http_done => {
+                    http_done = true;
+                    match res {
+                        Ok(Ok(())) => http_result = Some(Ok(())),
+                        Ok(Err(err)) => http_result = Some(Err(err.into())),
+                        Err(err) if err.is_cancelled() => {}
+                        Err(err) => {
+                            http_result = Some(Err(tm_types::TmError::Io(format!(
+                                "HTTP server task panicked: {err}"
+                            ))));
+                        }
+                    }
+                }
+                _ = &mut *poller, if !poller_done => {
+                    poller_done = true;
+                }
+                _ = &mut workers_fut, if !workers_done => {
+                    workers_done = true;
+                }
+                _ = &mut grace_timer => {
+                    timed_out = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if forced_by_signal {
+        if !renderer.is_quiet() {
+            renderer.note("Received second signal; exiting immediately.");
+        }
+        tokio::join!(
+            abort_if_pending(http_handle, http_done),
+            abort_if_pending(poller, poller_done),
+            abort_workers_if_pending(workers, workers_done),
+        );
+        return Ok(());
+    }
+
+    if timed_out {
+        let mut stuck = Vec::new();
+        if !http_done {
+            stuck.push("HTTP server");
+        }
+        if !poller_done {
+            stuck.push("event poller");
+        }
+        if !workers_done {
+            stuck.push("background workers");
+        }
+        tracing::warn!(
+            remaining = %stuck.join(", "),
+            "shutdown grace period elapsed; aborting remaining server tasks"
+        );
+        if !renderer.is_quiet() {
+            renderer.note(&format!(
+                "Shutdown grace period elapsed ({}); aborting remaining tasks.",
+                stuck.join(", ")
+            ));
+        }
+        tokio::join!(
+            abort_if_pending(http_handle, http_done),
+            abort_if_pending(poller, poller_done),
+            abort_workers_if_pending(workers, workers_done),
+        );
+        return http_result.unwrap_or(Ok(()));
+    }
+
+    http_result.unwrap_or(Ok(()))
+}
+
+/// Wait in parallel for the broadcast poller and optional background worker runner to drain
+/// within one shared `grace` period, concurrently aborting and briefly settling any remaining
+/// task if `grace` elapses.
+async fn drain_background_subsystems(
+    poller: &mut tokio::task::JoinHandle<()>,
+    mut workers: Option<crate::sched::BackgroundRunner>,
+    grace: std::time::Duration,
+) {
+    let mut poller_done = false;
+    let mut workers_done = workers.is_none();
+
+    let timed_out = {
+        let mut workers_fut = std::pin::pin!(async {
+            if let Some(runner) = workers.as_mut() {
+                let _ = runner.wait_until_stopped().await;
+            }
+        });
+        tokio::time::timeout(grace, async {
+            while !(poller_done && workers_done) {
+                tokio::select! {
+                    _ = &mut *poller, if !poller_done => {
+                        poller_done = true;
+                    }
+                    _ = &mut workers_fut, if !workers_done => {
+                        workers_done = true;
+                    }
+                }
+            }
+        })
+        .await
+        .is_err()
+    };
+
+    if timed_out {
+        tokio::join!(
+            abort_if_pending(poller, poller_done),
+            abort_workers_if_pending(workers, workers_done),
+        );
+    }
+}
+
+/// Abort a task if it has not yet finished, waiting briefly so it can drop its owned state
+/// handles cleanly before `AppState` is dropped.
+async fn abort_if_pending<T>(handle: &mut tokio::task::JoinHandle<T>, done: bool) {
+    if !done {
+        handle.abort();
+        let _ = tokio::time::timeout(ABORT_SETTLE_GRACE, handle).await;
+    }
+}
+
+/// Abort and briefly settle the background worker runner if it has not yet finished.
+async fn abort_workers_if_pending(workers: Option<crate::sched::BackgroundRunner>, done: bool) {
+    if done {
+        return;
+    }
+    if let Some(runner) = workers {
+        runner.abort_and_settle(ABORT_SETTLE_GRACE).await;
+    }
 }
 
 #[cfg(test)]
@@ -436,5 +700,155 @@ mod tests {
         // No grandparent to walk up to: stays None rather than panicking.
         assert_eq!(installed_web_dir(Path::new("tm")), None);
         assert_eq!(installed_web_dir(Path::new("/tm")), None);
+    }
+
+    #[tokio::test]
+    async fn drain_subsystems_completes_cleanly_within_grace() {
+        let mut http = tokio::spawn(async { Ok(()) });
+        let mut poller = tokio::spawn(async {});
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let worker_handle = tokio::spawn(async move {
+            let _ = rx.wait_for(|&stopped| stopped).await;
+        });
+        let workers = crate::sched::BackgroundRunner::from_test_parts(tx, worker_handle);
+        workers.begin_shutdown();
+        let renderer = Renderer::new(false, true, true, false);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            drain_subsystems(
+                &mut http,
+                &mut poller,
+                Some(workers),
+                std::future::pending::<&'static str>(),
+                std::time::Duration::from_secs(2),
+                &renderer,
+            ),
+        )
+        .await
+        .expect("clean drain should complete well within 1s");
+        assert!(result.is_ok(), "clean drain should succeed: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn drain_subsystems_aborts_immediately_on_second_signal() {
+        let mut http = tokio::spawn(async { std::future::pending::<std::io::Result<()>>().await });
+        let mut poller = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        let worker_handle = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let workers = crate::sched::BackgroundRunner::from_test_parts(tx, worker_handle);
+        let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<&'static str>();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = sig_tx.send("SIGTERM");
+        });
+        let renderer = Renderer::new(false, true, true, false);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            drain_subsystems(
+                &mut http,
+                &mut poller,
+                Some(workers),
+                async move { sig_rx.await.unwrap_or("SIGTERM") },
+                std::time::Duration::from_secs(5),
+                &renderer,
+            ),
+        )
+        .await
+        .expect("second signal should abort well before grace deadline");
+        assert!(result.is_ok(), "second-signal abort should return Ok");
+        assert!(http.is_finished(), "HTTP task should be aborted");
+        assert!(poller.is_finished(), "poller task should be aborted");
+    }
+
+    #[tokio::test]
+    async fn drain_subsystems_aborts_remaining_tasks_when_grace_elapses() {
+        let mut http = tokio::spawn(async { std::future::pending::<std::io::Result<()>>().await });
+        let mut poller = tokio::spawn(async {});
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        let worker_handle = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let workers = crate::sched::BackgroundRunner::from_test_parts(tx, worker_handle);
+        let renderer = Renderer::new(false, true, true, false);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            drain_subsystems(
+                &mut http,
+                &mut poller,
+                Some(workers),
+                std::future::pending::<&'static str>(),
+                std::time::Duration::from_millis(60),
+                &renderer,
+            ),
+        )
+        .await
+        .expect("grace timeout should stay bounded within 1s");
+        assert!(
+            result.is_ok(),
+            "grace timeout should abort cleanly and return Ok"
+        );
+        assert!(http.is_finished(), "stuck HTTP task should be aborted");
+        assert!(poller.is_finished(), "poller task should have finished");
+    }
+
+    #[tokio::test]
+    async fn drain_background_subsystems_bounds_poller_and_workers_under_one_grace() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MarkDropped(Arc<AtomicBool>);
+        impl Drop for MarkDropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let poller_dropped = Arc::new(AtomicBool::new(false));
+        let worker_dropped = Arc::new(AtomicBool::new(false));
+
+        let poller_guard = MarkDropped(Arc::clone(&poller_dropped));
+        let mut poller = tokio::spawn(async move {
+            let _guard = poller_guard;
+            std::future::pending::<()>().await;
+        });
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let worker_guard = MarkDropped(Arc::clone(&worker_dropped));
+        let worker_handle = tokio::spawn(async move {
+            let _guard = worker_guard;
+            std::future::pending::<()>().await;
+        });
+        let workers = crate::sched::BackgroundRunner::from_test_parts(tx, worker_handle);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            drain_background_subsystems(
+                &mut poller,
+                Some(workers),
+                std::time::Duration::from_millis(60),
+            ),
+        )
+        .await
+        .expect("unexpected-HTTP-exit teardown should stay bounded under one grace period");
+
+        assert!(
+            *rx.borrow(),
+            "background worker runner should receive shutdown signal"
+        );
+        assert!(poller.is_finished(), "stuck poller task should be aborted");
+        assert!(
+            poller_dropped.load(Ordering::SeqCst),
+            "stuck poller task should settle and drop its state"
+        );
+        assert!(
+            worker_dropped.load(Ordering::SeqCst),
+            "stuck worker task should settle and drop its state"
+        );
     }
 }

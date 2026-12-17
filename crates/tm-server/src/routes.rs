@@ -1235,11 +1235,17 @@ async fn create_approval(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<CreateApprovalRequest>,
 ) -> Result<Json<Value>, ServerError> {
+    if state.is_shutting_down() {
+        return Err(ServerError::ApprovalFailed(
+            "server is shutting down".to_string(),
+        ));
+    }
     if state.approvals.pending().len() >= MAX_PENDING_APPROVALS {
         return Err(ServerError::TooMany(format!(
             "{MAX_PENDING_APPROVALS} approvals are already waiting for a decision."
         )));
     }
+    let mut shutdown_rx = state.subscribe_shutdown();
     let id = format!("AP-{}", state.ids.random_hex(12));
     let request = ApprovalRequest {
         id: id.clone(),
@@ -1250,10 +1256,17 @@ async fn create_approval(
         requested_at: state.clock.now(),
     };
     let waiter = state.approvals.open(request);
-    let decision = waiter
-        .wait()
-        .await
-        .map_err(|e| ServerError::ApprovalFailed(e.to_string()))?;
+    let decision = tokio::select! {
+        biased;
+        _ = async { let _ = shutdown_rx.wait_for(|&stopped| stopped).await; } => {
+            return Err(ServerError::ApprovalFailed(
+                "server is shutting down".to_string(),
+            ));
+        }
+        result = waiter.wait() => {
+            result.map_err(|e| ServerError::ApprovalFailed(e.to_string()))?
+        }
+    };
     Ok(Json(
         json!({"id": id, "decision": approval_decision_json(&decision)}),
     ))
@@ -2446,6 +2459,71 @@ mod tests {
         let opened = handle.await.expect("task join").expect("create_approval");
         let Json(opened_body) = opened;
         assert_eq!(opened_body["decision"]["approve"]["note"], "looks safe");
+    }
+
+    #[tokio::test]
+    async fn pending_approval_unblocks_cleanly_on_shutdown() {
+        let (_dir, state) = test_state();
+        let opener_state = state.clone();
+        let handle = tokio::spawn(async move {
+            create_approval(
+                State(opener_state),
+                ApiJson(CreateApprovalRequest {
+                    ticket: None,
+                    requested_by: actor(),
+                    subject: "pending during shutdown".to_string(),
+                    detail: "must unblock when server stops".to_string(),
+                }),
+            )
+            .await
+        });
+
+        let mut pending = Vec::new();
+        for _ in 0..50 {
+            let Json(list) = list_approvals(State(state.clone())).await;
+            pending = list.as_array().expect("array").clone();
+            if !pending.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pending.len(), 1);
+
+        state.signal_shutdown();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("pending approval should unblock promptly on shutdown")
+            .expect("task join")
+            .expect_err("shutdown should fail pending approval");
+        match &err {
+            ServerError::ApprovalFailed(msg) => {
+                assert!(
+                    msg.contains("server is shutting down"),
+                    "unexpected message: {msg}"
+                );
+            }
+            other => panic!("expected ApprovalFailed, got {other:?}"),
+        }
+        assert_eq!(status_of(err), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // An approval opened after shutdown is already signaled fails immediately without blocking.
+        let late_err = tokio::time::timeout(
+            Duration::from_secs(1),
+            create_approval(
+                State(state),
+                ApiJson(CreateApprovalRequest {
+                    ticket: None,
+                    requested_by: actor(),
+                    subject: "late approval".to_string(),
+                    detail: "already shutting down".to_string(),
+                }),
+            ),
+        )
+        .await
+        .expect("late approval should not block")
+        .expect_err("late approval should error");
+        assert!(matches!(late_err, ServerError::ApprovalFailed(_)));
     }
 
     #[tokio::test]
