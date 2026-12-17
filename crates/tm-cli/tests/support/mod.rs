@@ -22,6 +22,9 @@ pub struct Pty {
     /// the still-running child.
     #[allow(dead_code)]
     pair: PtyPair,
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    initial_local_flags: Option<u128>,
     child: Box<dyn Child + Send + Sync>,
     output: Arc<Mutex<Vec<u8>>>,
     consumed: usize,
@@ -45,6 +48,12 @@ impl Pty {
                 pixel_height: 0,
             })
             .map_err(|e| std::io::Error::other(format!("opening a pty: {e}")))?;
+
+        #[cfg(unix)]
+        let initial_local_flags = pair
+            .master
+            .get_termios()
+            .map(|t| u128::from(t.local_flags.bits()));
 
         let child = pair
             .slave
@@ -84,6 +93,8 @@ impl Pty {
 
         Ok(Pty {
             pair,
+            #[cfg(unix)]
+            initial_local_flags,
             child,
             output,
             consumed: 0,
@@ -151,6 +162,16 @@ impl Pty {
     #[allow(dead_code)]
     pub fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Compare the real tty's local modes (including echo and canonical input)
+    /// with the state before the child started, independent of screen escapes.
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    pub fn local_modes_restored(&self) -> bool {
+        let initial = self.initial_local_flags.expect("initial PTY flags");
+        let current = self.pair.master.get_termios().expect("current PTY flags");
+        u128::from(current.local_flags.bits()) == initial
     }
 
     /// The OS process id of the child spawned inside this PTY, if available.

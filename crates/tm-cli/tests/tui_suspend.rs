@@ -121,6 +121,8 @@ mod unix_tests {
             "TUI must enable mouse capture on startup"
         );
 
+        assert!(!pty.local_modes_restored(), "TUI must change tty modes");
+
         // 2. Suspend (SIGTSTP) + Restore: child stops and terminal modes are restored.
         send_signal("TSTP", pid);
         assert!(
@@ -148,6 +150,8 @@ mod unix_tests {
             pty.is_running(),
             "suspended child must be stopped, not exited"
         );
+
+        assert!(pty.local_modes_restored(), "suspend must restore tty modes");
 
         // 3. Resume (SIGCONT): child leaves stopped state and re-enters TUI modes + repaints.
         send_signal("CONT", pid);
@@ -182,6 +186,8 @@ mod unix_tests {
             "mouse capture must be re-enabled after resume"
         );
 
+        assert!(!pty.local_modes_restored(), "resume must re-enter raw mode");
+
         // 4. Next keypress: typing immediately after resume reaches the chat prompt without \r.
         pty.write(b"resumed-ok")
             .expect("write keypresses after resume");
@@ -195,6 +201,7 @@ mod unix_tests {
         pty.write(&[0x15]).expect("ctrl-u to clear prompt");
         pty.write(&[0x04]).expect("ctrl-d to quit cleanly");
         let exited_cleanly = pty.wait(WAIT).expect("wait for clean exit after ctrl-d");
+        guard.disarm();
         assert!(
             exited_cleanly,
             "`tm` must exit 0 cleanly on ctrl-d after suspend/resume"
@@ -216,6 +223,6 @@ mod unix_tests {
             "mouse capture must be disabled after exit"
         );
 
-        guard.disarm();
+        assert!(pty.local_modes_restored(), "exit must restore tty modes");
     }
 }

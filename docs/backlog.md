@@ -66,13 +66,14 @@ it's intentionally not agent-facing yet.
 
 ## D-002 terminal-UI consequences: real, evidence-based gap list (not urgent, but concrete)
 
-A fact-finding pass (not a fix) against `docs/decisions/D-002-terminal-ui-stack.md`'s six explicit
-"Consequences" found: (1) SIGTERM/SIGHUP and (2) SIGTSTP/SIGCONT are real, signal-tested via
-`kill`/re-exec'd child processes, but no test asserts the tty was *actually* restored/re-entered
-afterward — `teardown_terminal`/`setup_terminal` errors are silently swallowed
-(`crates/tm-tui/src/runtime.rs:109-121`), and a real one was observed live during this testing
-pass: `"tm-tui: failed to re-enter the terminal after SIGCONT: Device not configured (os error
-6)"`, uncaught by the test suite because it only awaits a notification firing, not the `Result`.
+(1) SIGTERM/SIGHUP have real signal tests. A PTY assertion for teardown after termination
+remains open. (2) The [suspend/resume regression](../crates/tm-cli/tests/tui_suspend.rs)
+drives a real chat session through SIGTSTP, SIGCONT, typed input and clean exit. It checks
+the tty's local flags, alternate screen, mouse capture and bracketed paste at each transition.
+Run `cargo test -j 2 -p tm-cli --test tui_suspend` on macOS or Linux. A failed terminal setup
+now returns a runtime error before redraw. The [runtime tests](../crates/tm-tui/src/runtime.rs)
+cover that failure separately from the successful PTY path.
+
 (3) truecolor detection exceeds the D-002 ask (a real OSC 11/DA1 probe, not just env trust). (4)
 synchronized-output enable/disable logic is tested; actual per-frame emission of the DEC 2026
 escape sequences is not. (5) grapheme-width handling is careful and well-tested at the unit level,
