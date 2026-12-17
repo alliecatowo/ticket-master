@@ -2296,22 +2296,54 @@ impl Store {
         summary: String,
         actor: ParticipantId,
     ) -> tm_types::Result<Vec<Event>> {
-        let ticket = ticket.clone();
-        let artifact = artifact.clone();
+        self.record_evidence(ticket, Some(kind), artifact, summary, actor)
+    }
+
+    /// Attach additional executor evidence while preserving any existing link for the ticket
+    /// and artifact. The existence check and append share the same transaction.
+    pub fn attach_executor_evidence_if_missing(
+        &self,
+        ticket: &TicketId,
+        artifact: &ArtifactId,
+        summary: String,
+        actor: ParticipantId,
+    ) -> tm_types::Result<Vec<Event>> {
+        self.record_evidence(ticket, None, artifact, summary, actor)
+    }
+
+    fn record_evidence(
+        &self,
+        ticket: &TicketId,
+        explicit_kind: Option<EvidenceKind>,
+        artifact: &ArtifactId,
+        summary: String,
+        actor: ParticipantId,
+    ) -> tm_types::Result<Vec<Event>> {
         self.run_command(move |view| {
-            if !view.tickets.contains_key(&ticket) {
-                return Err(TmError::not_found("ticket", &ticket));
+            if !view.tickets.contains_key(ticket) {
+                return Err(TmError::not_found("ticket", ticket));
             }
-            if !view.artifacts.contains_key(&artifact) {
-                return Err(TmError::not_found("artifact", &artifact));
-            }
-            Ok(vec![evidence_draft(
-                &ticket,
-                kind,
-                &artifact,
-                summary.clone(),
-                actor.clone(),
-            )])
+            let stored_artifact = view
+                .artifacts
+                .get(artifact)
+                .ok_or_else(|| TmError::not_found("artifact", artifact))?;
+            let kind = match explicit_kind {
+                Some(kind) => kind,
+                None => {
+                    if view
+                        .evidence
+                        .iter()
+                        .any(|item| item.ticket == *ticket && item.artifact == *artifact)
+                    {
+                        return Ok(Vec::new());
+                    }
+                    match stored_artifact.kind {
+                        ArtifactKind::Patch => EvidenceKind::Diff,
+                        _ => EvidenceKind::Review,
+                    }
+                }
+            };
+            Ok(vec![evidence_draft(ticket, kind, artifact, summary, actor)])
         })
     }
 
