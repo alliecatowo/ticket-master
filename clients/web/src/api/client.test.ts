@@ -1,5 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
-import { describeError, HttpError, parseSseFrame, TicketmasterClient, transitionBody } from "./client";
+import {
+  ActionRequestError,
+  describeError,
+  HttpError,
+  isConflictError,
+  parseSseFrame,
+  TicketmasterClient,
+  transitionBody,
+} from "./client";
 import { ticket } from "../test/fixtures";
 
 const ACTOR = "human:allie";
@@ -9,18 +17,34 @@ describe("transitionBody", () => {
     expect(transitionBody({ type: "queue" }, ACTOR)).toEqual({ activate: { actor: ACTOR } });
   });
 
-  it("accepts with a null note unless one is given", () => {
-    expect(transitionBody({ type: "accept" }, ACTOR)).toEqual({ accept: { note: null, actor: ACTOR } });
+  it("accepts with a null note unless one is given, and omits expected_submission_seq when absent", () => {
+    const legacy = transitionBody({ type: "accept" }, ACTOR);
+    expect(legacy).toEqual({ accept: { note: null, actor: ACTOR } });
+    expect("expected_submission_seq" in (legacy as { accept: Record<string, unknown> }).accept).toBe(false);
+
     expect(transitionBody({ type: "accept", note: "  ship it " }, ACTOR)).toEqual({
       accept: { note: "ship it", actor: ACTOR },
     });
+    expect(transitionBody({ type: "accept", expectedSubmissionSeq: 12 }, ACTOR)).toEqual({
+      accept: { note: null, actor: ACTOR, expected_submission_seq: 12 },
+    });
+    expect(transitionBody({ type: "accept", note: "lgtm", expectedSubmissionSeq: 12 }, ACTOR)).toEqual({
+      accept: { note: "lgtm", actor: ACTOR, expected_submission_seq: 12 },
+    });
   });
 
-  it("rejects with a trimmed reason, and refuses a blank one", () => {
-    expect(transitionBody({ type: "reject", reason: "  no tests\n" }, ACTOR)).toEqual({
-      reject: { reason: "no tests", actor: ACTOR },
+  it("rejects with a trimmed reason, includes expected_submission_seq only when given, and refuses a blank one", () => {
+    const legacy = transitionBody({ type: "reject", reason: "  no tests\n" }, ACTOR);
+    expect(legacy).toEqual({ reject: { reason: "no tests", actor: ACTOR } });
+    expect("expected_submission_seq" in (legacy as { reject: Record<string, unknown> }).reject).toBe(false);
+
+    expect(transitionBody({ type: "reject", reason: "  no tests\n", expectedSubmissionSeq: 19 }, ACTOR)).toEqual({
+      reject: { reason: "no tests", actor: ACTOR, expected_submission_seq: 19 },
     });
     expect(() => transitionBody({ type: "reject", reason: "   " }, ACTOR)).toThrow(/reason/);
+    expect(() => transitionBody({ type: "reject", reason: " \t\n ", expectedSubmissionSeq: 19 }, ACTOR)).toThrow(
+      /reason/,
+    );
   });
 
   it("retries with null guidance, or the trimmed guidance", () => {
@@ -116,6 +140,33 @@ describe("TicketmasterClient", () => {
     expect(fetchImpl.mock.calls[0][0]).toBe("/events?from=0");
   });
 
+  it("fetches GET /tickets/:id/review with a coherent ticket and submission snapshot", async () => {
+    const reviewBody = {
+      ticket: ticket({ id: "T-3", state: "submitted" }),
+      submission: {
+        seq: 42,
+        summary: "Added login flow",
+        evidence: [
+          {
+            ticket: "T-3",
+            kind: "review",
+            artifact: "ART-000000000042",
+            produced_by: "agent:worker-1",
+            ts: "2026-01-01T00:05:00Z",
+            summary: "submission evidence",
+          },
+        ],
+      },
+    };
+    const fetchImpl = vi.fn(async () => okJson(reviewBody));
+    const client = new TicketmasterClient({ fetchImpl, token: "secret-token" });
+    const review = await client.getTicketReview("T-3");
+    expect(review).toEqual(reviewBody);
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/tickets/T-3/review");
+    expect(new Headers(init.headers).get("authorization")).toBe("Bearer secret-token");
+  });
+
   it("ignores comment and malformed frames", () => {
     expect(parseSseFrame(": keep-alive")).toBeNull();
     expect(parseSseFrame("data: {not json")).toBeNull();
@@ -145,5 +196,30 @@ describe("describeError", () => {
 
   it("says the server is unreachable on a network error", () => {
     expect(describeError(new TypeError("Failed to fetch"))).toMatch(/Couldn't reach tm serve/);
+  });
+});
+
+describe("ActionRequestError and isConflictError", () => {
+  it("preserves HTTP status and code across act() while keeping user-facing messages", () => {
+    const conflict = new HttpError(
+      409,
+      JSON.stringify({ error: "conflict", message: "conflict: T-2 no longer has the reviewed submission" }),
+    );
+    const wrapped = new ActionRequestError(conflict);
+    expect(wrapped).toBeInstanceOf(Error);
+    expect(wrapped.status).toBe(409);
+    expect(wrapped.code).toBe("conflict");
+    expect(wrapped.message).toBe("Can't do that now: T-2 no longer has the reviewed submission");
+    expect(isConflictError(conflict)).toBe(true);
+    expect(isConflictError(wrapped)).toBe(true);
+
+    const denied = new ActionRequestError(
+      new HttpError(403, JSON.stringify({ error: "authority_denied", message: "authority denied: nope" })),
+    );
+    expect(denied.status).toBe(403);
+    expect(denied.code).toBe("authority_denied");
+    expect(isConflictError(denied)).toBe(false);
+    expect(isConflictError(new ActionRequestError(new TypeError("Failed to fetch")))).toBe(false);
+    expect(isConflictError(new Error("generic"))).toBe(false);
   });
 });

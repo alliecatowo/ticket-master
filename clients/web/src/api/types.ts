@@ -96,6 +96,21 @@ export interface Evidence {
   summary: string;
 }
 
+/** The latest reviewable or decided submission returned by `GET /tickets/:id/review`. */
+export interface ReviewSubmission {
+  /** Sequence of the `ticket.submitted` event; send back as `expected_submission_seq`. */
+  seq: number;
+  summary: string;
+  /** Evidence explicitly linked by this submission (excludes ticket-wide history). */
+  evidence: Evidence[];
+}
+
+/** Coherent ticket + latest submission snapshot returned by `GET /tickets/:id/review`. */
+export interface TicketReview {
+  ticket: Ticket;
+  submission: ReviewSubmission | null;
+}
+
 export interface Lease {
   id: LeaseId;
   ticket: TicketId;
@@ -199,8 +214,8 @@ export interface WireEvent {
  */
 export type TransitionRequest =
   | { activate: { actor: ParticipantId } }
-  | { accept: { note: string | null; actor: ParticipantId } }
-  | { reject: { reason: string; actor: ParticipantId } }
+  | { accept: { note: string | null; actor: ParticipantId; expected_submission_seq?: number } }
+  | { reject: { reason: string; actor: ParticipantId; expected_submission_seq?: number } }
   | { retry: { guidance: string | null; actor: ParticipantId } }
   | { cancel: { reason: string | null; actor: ParticipantId } };
 

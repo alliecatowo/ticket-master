@@ -573,7 +573,7 @@ pub fn ticket_show(
         .get(&ticket_id)
         .ok_or_else(|| TmError::not_found("ticket", &ticket_id))?;
     let usage = crate::stats::ticket_usage(&events, &ticket_id);
-    let review = tm_core::review::Submission::latest(&events, &ticket_id)?;
+    let review = tm_core::review::Submission::latest(&events, &ticket_id);
     let submission = review.as_ref().map(|review| review.summary.as_str());
     let submission_evidence = review
         .as_ref()
@@ -619,7 +619,7 @@ pub fn ticket_show(
             })
             .collect();
         if !other_evidence.is_empty() {
-            text.push_str("\nOther ticket evidence (including unscoped checks)\n");
+            text.push_str("\nOther ticket evidence (history and unscoped checks)\n");
             for item in other_evidence {
                 text.push_str(&format!("  {}\n", overview::evidence_line(item)));
             }

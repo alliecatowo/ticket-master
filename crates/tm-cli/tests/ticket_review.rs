@@ -100,8 +100,9 @@ fn ticket_show_exposes_submission_and_evidence_for_human_review() {
 
 #[test]
 fn resubmission_keeps_current_evidence_separate_from_the_previous_attempt() {
-    use tm_core::{ArtifactKind, EvidenceKind, Store, Trigger};
-    use tm_types::{ParticipantId, TicketId};
+    use tm_core::artifact::{hash_bytes, INLINE_LIMIT_BYTES};
+    use tm_core::{ArtifactKind, ArtifactStorage, EvidenceKind, Store, Trigger};
+    use tm_types::{ArtifactId, ParticipantId, TicketId};
 
     let project = tempfile::tempdir().expect("project");
     let home = tempfile::tempdir().expect("home");
@@ -115,7 +116,7 @@ fn resubmission_keeps_current_evidence_separate_from_the_previous_attempt() {
     tm(root, home, &["ticket", "activate", id]).success();
     let store = Store::open(root).expect("open fixture store");
     let actor = ParticipantId::system();
-    let submit = |summary: &str| {
+    let submit = |summary: &str, filename: &str, bytes: &[u8]| {
         let authority = store.view().expect("view").tickets[&ticket]
             .authority
             .clone();
@@ -125,28 +126,26 @@ fn resubmission_keeps_current_evidence_separate_from_the_previous_attempt() {
         store
             .transition(&ticket, Trigger::WorkStarted, actor.clone())
             .expect("start fixture attempt");
-        let events = store
-            .store_artifact(
-                ArtifactKind::Report,
-                "text/plain".into(),
-                summary.as_bytes().to_vec(),
-                serde_json::json!({}),
-                Some(ticket.clone()),
-                actor.clone(),
-            )
-            .expect("store distinct submission artifact");
-        let artifact = events[0]
-            .payload
-            .as_artifact_created()
-            .expect("artifact creation")
-            .artifact
-            .clone();
-        store
-            .submit(&ticket, summary.to_owned(), vec![artifact], actor.clone())
-            .expect("submit fixture attempt");
+        std::fs::write(root.join(filename), bytes).expect("write submission evidence");
+        tm(
+            root,
+            home,
+            &[
+                "ticket",
+                "submit",
+                id,
+                "--summary",
+                summary,
+                "--evidence",
+                filename,
+            ],
+        )
+        .success();
     };
 
-    submit("first submission only");
+    let first_bytes = vec![b'a'; INLINE_LIMIT_BYTES + 1];
+    let revised_bytes = vec![b'b'; INLINE_LIMIT_BYTES + 1];
+    submit("first submission only", "first-report.txt", &first_bytes);
     let first = show(root, home, id);
     let first_artifact = first["submission_evidence"][0]["artifact"]
         .as_str()
@@ -162,31 +161,32 @@ fn resubmission_keeps_current_evidence_separate_from_the_previous_attempt() {
         first["submission_evidence"]
     );
 
-    submit("revised submission");
     let check_events = store
         .store_artifact(
-            ArtifactKind::CommandOutput,
+            ArtifactKind::Report,
             "text/plain".into(),
-            b"late check from the prior attempt".to_vec(),
-            serde_json::json!({ "passed": true }),
+            b"an independent review artifact".to_vec(),
+            serde_json::json!({}),
             Some(ticket.clone()),
             actor.clone(),
         )
-        .expect("store check output");
+        .expect("pre-store separate report");
     let check = &check_events[0]
         .payload
         .as_artifact_created()
         .expect("artifact creation")
         .artifact;
+
+    submit("revised submission", "revised-report.txt", &revised_bytes);
     store
         .attach_evidence(
             &ticket,
-            EvidenceKind::CommandOutput,
+            EvidenceKind::Review,
             check,
-            "late check passed".into(),
-            actor,
+            "submission evidence".into(),
+            ParticipantId::new("human:review-fixture").expect("CLI submitter identity"),
         )
-        .expect("link late post-submission check");
+        .expect("attach matching report immediately after the submission");
 
     let second = show(root, home, id);
     assert_eq!(second["submission"], "revised submission");
@@ -201,6 +201,22 @@ fn resubmission_keeps_current_evidence_separate_from_the_previous_attempt() {
         .and_then(|item| item["artifact"].as_str())
         .expect("revised artifact");
     assert_ne!(first_artifact, revised_artifact);
+    let persisted = Store::open(root).expect("reopen after the independent CLI processes");
+    let view = persisted
+        .view()
+        .expect("view with both submission artifacts");
+    for (id, bytes) in [
+        (first_artifact, first_bytes),
+        (revised_artifact, revised_bytes),
+    ] {
+        let artifact = &view.artifacts[&ArtifactId::new(id).expect("artifact ID")];
+        assert_eq!(artifact.hash, hash_bytes(&bytes));
+        let ArtifactStorage::OnDisk(path) = &artifact.storage else {
+            panic!("large CLI report must spill");
+        };
+        assert_eq!(std::fs::read(path).expect("read persisted report"), bytes);
+    }
+
     assert!(current
         .iter()
         .all(|item| item["artifact"] != check.as_str()));
