@@ -72,6 +72,9 @@ pub enum RuntimeError {
     /// A terminal control operation (raw mode, alternate screen, drawing, ...) failed.
     #[error("terminal I/O failed: {0}")]
     Io(#[from] io::Error),
+    /// A suspend ended, but we could not re-enter the terminal for the next frame.
+    #[error("could not resume the terminal after Ctrl+Z: {0}")]
+    Resume(#[source] io::Error),
     /// The application-message channel closed while the runtime was still expecting messages —
     /// every `MessageSender` clone was dropped without the runtime shutting down first.
     #[error("the application message channel closed unexpectedly")]
@@ -146,6 +149,20 @@ fn setup_terminal(want_mouse: bool) -> io::Result<bool> {
     } else {
         false
     };
+    Ok(mouse_enabled)
+}
+
+/// Restore the fullscreen viewport only after the terminal has been re-entered.
+/// A setup error must exit the event loop before it tries to draw on the shell's screen.
+fn resume_terminal(
+    terminal: &mut Terminal<CrosstermBackend<impl Write>>,
+    setup: io::Result<bool>,
+) -> Result<bool, RuntimeError> {
+    let mouse_enabled = setup.map_err(RuntimeError::Resume)?;
+    // Terminal::clear queries the cursor via stdin, racing EventStream's reader.
+    // Fullscreen resize uses the current dimensions and invalidates the back buffer
+    // without a cursor query, even if the window size stayed the same.
+    terminal.resize(terminal.size()?.into())?;
     Ok(mouse_enabled)
 }
 
@@ -354,10 +371,14 @@ impl Runtime {
                     break;
                 }
 
-                // Resumed from a suspend: the alt-screen contents are undefined now, so drop
-                // ratatui's diff buffer and repaint everything from scratch.
+                // SIGCONT requests a resume. Keep setup and redraw in the same task so
+                // setup failures propagate to the caller and Drop restores the terminal.
                 _ = self.resume.notified() => {
-                    self.terminal.clear()?;
+                    self.mouse_enabled = resume_terminal(
+                        &mut self.terminal,
+                        setup_terminal(self.mouse_enabled),
+                    )?;
+                    self.caps.mouse = self.mouse_enabled;
                     needs_redraw = true;
                 }
 
@@ -548,7 +569,7 @@ fn send_signal_to_self(signal: i32) -> io::Result<()> {
 
 /// Install handlers for `SIGTERM`, `SIGHUP`, `SIGTSTP`, and `SIGCONT`, notifying `shutdown` when
 /// a termination signal (`SIGTERM`/`SIGHUP`) requests the event loop stop, and `resume` when the
-/// terminal has been re-entered after a suspend.
+/// event loop must re-enter the terminal after a suspend.
 ///
 /// Runs as its own long-lived task (spawned by `Runtime::start`) for the lifetime of the
 /// process, independent of whether `Runtime::run`'s event loop is currently polling anything —
@@ -595,9 +616,6 @@ pub async fn install_signal_handlers(
                 }
             }
             _ = sigcont.recv() => {
-                if let Err(err) = setup_terminal(mouse_enabled) {
-                    eprintln!("tm: couldn't resume the terminal after Ctrl+Z: {err}");
-                }
                 // Same `notify_one` reasoning as `shutdown` above: `resume`'s listener is also
                 // rebuilt every loop iteration.
                 resume.notify_one();
@@ -688,6 +706,30 @@ mod tests {
         timeout(StdDuration::from_secs(5), shutdown.notified())
             .await
             .expect("a real SIGHUP must wake `shutdown.notified()` within the timeout");
+    }
+
+    #[test]
+    fn failed_resume_propagates_the_setup_error_before_redraw() {
+        use ratatui::{layout::Rect, TerminalOptions, Viewport};
+
+        // No controlling terminal required. A failed setup must short-circuit even
+        // the subsequent size query, which would otherwise mask the original error.
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(Vec::new()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .expect("fixed viewport does not query the tty");
+        let setup = Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "enter alternate screen",
+        ));
+        let error = resume_terminal(&mut terminal, setup).expect_err("resume must fail");
+        assert!(
+            matches!(error, RuntimeError::Resume(ref inner) if inner.kind() == io::ErrorKind::BrokenPipe)
+        );
+        assert!(error.to_string().contains("enter alternate screen"));
     }
 
     #[tokio::test]
