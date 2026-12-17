@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
@@ -36,20 +37,35 @@ pub async fn serve(
     renderer: &Renderer,
 ) -> tm_types::Result<()> {
     let bind_addr = parse_bind_addr(args.addr.as_deref())?;
+    let configured_token = match &args.token_file {
+        Some(path) => Some(read_token_file(path)?),
+        None => None,
+    };
 
     // Install OS signal handlers eagerly before binding the listener or printing the ready
     // banner so a `SIGTERM`/`SIGINT` arriving immediately after startup is never lost to a
     // registration race.
     let mut signals = ShutdownSignals::install()?;
 
-    // Started before the config is built so `/health` and `/state` report whether workers are
-    // actually running, not just whether `--no-workers` was left off.
-    let workers = if args.no_workers {
+    // Bind the TCP listener FIRST — before opening `AppState`, preparing/starting background
+    // workers, spawning the broadcast poller, or writing `serve.token`. A bind failure (such as
+    // `EADDRINUSE` when another `tm serve` is already running on the port) therefore exits
+    // cleanly without touching the live server's token file or acquiring any ticket leases.
+    let listener = TcpListener::bind(bind_addr).await?;
+    let resolved_addr = listener.local_addr()?;
+    let base = format!("http://{resolved_addr}");
+
+    // Prepare (but do not start) the headless worker runner before building `ServerConfig` so
+    // `/health` and `/state` report accurate worker availability while ensuring no tick runs
+    // until `AppState`, `serve.token`, the poller, and the HTTP task are all ready.
+    let prepared_workers = if args.no_workers {
         None
     } else {
-        match crate::sched::spawn_background_runner_stoppable(Arc::clone(&project), WORKER_INTERVAL)
-        {
-            Ok(runner) => Some(runner),
+        match crate::sched::prepare_headless_background_runner(
+            Arc::clone(&project),
+            WORKER_INTERVAL,
+        ) {
+            Ok(prepared) => Some(prepared),
             Err(e) => {
                 renderer.note(&format!(
                     "Couldn't start working tickets: {e}. You can still create and review them."
@@ -59,10 +75,6 @@ pub async fn serve(
         }
     };
 
-    let configured_token = match &args.token_file {
-        Some(path) => Some(read_token_file(path)?),
-        None => None,
-    };
     let config = tm_server::state::ServerConfig {
         project_root: project.root.clone(),
         state_dir: project.state_dir.clone(),
@@ -72,7 +84,7 @@ pub async fn serve(
         broadcast_poll_interval: std::time::Duration::from_millis(100),
         sse_replay_page_size: 100,
         sse_keep_alive: std::time::Duration::from_secs(15),
-        workers: workers.is_some(),
+        workers: prepared_workers.is_some(),
     };
 
     let state = Arc::new(tm_server::state::AppState::open(
@@ -81,13 +93,14 @@ pub async fn serve(
         project.ids.clone(),
     )?);
 
-    let mut poller = state.spawn_broadcast_poller();
-
-    // Every request needs the operator bearer token, loopback included. It lives in a 0600 file
-    // under the state dir (never printed) so the `tm` tooling and the user can read it, and the
-    // browser gets it in a URL fragment, which is never sent over the wire.
+    // Every request needs the operator bearer token, loopback included. It lives in an atomically
+    // written 0600 file under the state dir (never printed) so the `tm` tooling and the user can
+    // read it, and is cleaned up on shutdown only if it still holds this server's token.
     let token_path = project.state_dir.join(TOKEN_FILE);
-    write_token_file(&token_path, state.credentials.operator_token())?;
+    let mut token_guard = TokenFileGuard::create(
+        token_path.clone(),
+        state.credentials.operator_token().to_string(),
+    )?;
 
     let web_dir = find_web_client_dir(args.web_dir.as_deref());
     let router = compose_app(
@@ -96,9 +109,7 @@ pub async fn serve(
         web_dir.as_deref(),
     );
 
-    let listener = TcpListener::bind(bind_addr).await?;
-    let resolved_addr = listener.local_addr()?;
-    let base = format!("http://{resolved_addr}");
+    let mut poller = state.spawn_broadcast_poller();
 
     let (http_shutdown_tx, http_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let mut http_handle = tokio::spawn(async move {
@@ -108,6 +119,8 @@ pub async fn serve(
             })
             .await
     });
+
+    let workers = prepared_workers.map(crate::sched::PreparedBackgroundRunner::start);
 
     if !renderer.is_quiet() {
         renderer.note(&format!("Serving the API at {base}"));
@@ -189,8 +202,11 @@ pub async fn serve(
         }
     };
 
-    // Explicitly release `EventHub` and SQLite handles before returning `Ok(())` so any remaining
-    // SSE bridge threads wake and close cleanly prior to process exit.
+    // Remove our owned `serve.token` (only if untouched by a newer server) and explicitly release
+    // `EventHub` and SQLite handles before returning `Ok(())` so any remaining SSE bridge threads
+    // wake and close cleanly prior to process exit.
+    token_guard.cleanup();
+    drop(token_guard);
     drop(state);
     drop(project);
     served
@@ -240,19 +256,126 @@ pub(crate) fn read_token_file(path: &Path) -> tm_types::Result<String> {
 /// File (under the project state dir) holding the operator bearer token of the running server.
 const TOKEN_FILE: &str = "serve.token";
 
-/// Write `token` to `path` readable only by the current user, replacing any stale file.
+/// Monotonic counter for unique sibling temp filenames in [`write_token_file`].
+static TOKEN_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically write `token` to `path` readable only by the current user (`0o600` on Unix),
+/// replacing any stale file via sibling temp file + `sync_all` + `rename`.
 pub(crate) fn write_token_file(path: &Path, token: &str) -> std::io::Result<()> {
     use std::io::Write;
-    let _ = std::fs::remove_file(path);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+
+    let mut tmp_path = None;
+    let mut file = None;
+    for _ in 0..16 {
+        let seq = TOKEN_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{TOKEN_FILE}.tmp.{pid}.{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(opened) => {
+                tmp_path = Some(candidate);
+                file = Some(opened);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     }
-    let mut file = opts.open(path)?;
-    file.write_all(token.as_bytes())
+
+    let (Some(tmp_path), Some(mut file)) = (tmp_path, file) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "could not allocate temporary token file in {}",
+                parent.display()
+            ),
+        ));
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(token.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+/// RAII guard for `<state_dir>/serve.token`.
+///
+/// Removes `path` on explicit [`Self::cleanup`] or [`Drop`] ONLY if its trimmed contents still
+/// equal `token`, ensuring a shutting-down server never deletes a newer server's token file.
+struct TokenFileGuard {
+    path: PathBuf,
+    token: String,
+    cleaned: bool,
+}
+
+impl TokenFileGuard {
+    fn create(path: PathBuf, token: String) -> std::io::Result<Self> {
+        write_token_file(&path, &token)?;
+        Ok(TokenFileGuard {
+            path,
+            token,
+            cleaned: false,
+        })
+    }
+
+    fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        match std::fs::read_to_string(&self.path) {
+            Ok(on_disk) if on_disk.trim() == self.token => {
+                if let Err(err) = std::fs::remove_file(&self.path) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(
+                            path = %self.path.display(),
+                            error = %err,
+                            "failed to remove owned serve.token on shutdown"
+                        );
+                    }
+                }
+            }
+            Ok(_) => {
+                tracing::debug!(
+                    path = %self.path.display(),
+                    "leaving serve.token untouched because it now holds a different token"
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "could not inspect serve.token before cleanup"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for TokenFileGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
 }
 
 /// Open `url` with the platform's opener.
@@ -849,6 +972,39 @@ mod tests {
         assert!(
             worker_dropped.load(Ordering::SeqCst),
             "stuck worker task should settle and drop its state"
+        );
+    }
+
+    #[test]
+    fn token_file_guard_removes_owned_token_and_preserves_replaced_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("serve.token");
+
+        {
+            let _guard = TokenFileGuard::create(path.clone(), "token-owned-123456".to_string())
+                .expect("create owned token");
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("read owned token"),
+                "token-owned-123456"
+            );
+        }
+        assert!(
+            !path.exists(),
+            "dropping TokenFileGuard must remove the token file it still owns"
+        );
+
+        {
+            let _guard = TokenFileGuard::create(path.clone(), "token-older-123456".to_string())
+                .expect("create older token");
+            write_token_file(&path, "token-newer-654321").expect("replace token");
+        }
+        assert!(
+            path.exists(),
+            "dropping TokenFileGuard must NOT remove a token file overwritten by a newer server"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read newer token"),
+            "token-newer-654321"
         );
     }
 }

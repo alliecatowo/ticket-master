@@ -12,15 +12,18 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use tm_core::executor::{validate_return_scope, ExecutorOutcome, ExecutorTask};
 use tm_core::store::Store;
 use tm_core::ticket::{FailureClass, TicketState, Trigger};
 use tm_core::{ArtifactKind, EvidenceKind, Executor, Ticket};
 use tm_events::Event;
 use tm_types::{LeaseId, ParticipantId, Predicate, Role, TicketId};
+use tokio::io::AsyncReadExt;
 
 use crate::select::capabilities_satisfy;
 
@@ -98,6 +101,8 @@ pub struct ExecutorDispatcher {
     context: Arc<dyn ContextPackSource>,
     registry: ExecutorRegistry,
     repo_root: Option<PathBuf>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    in_flight: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl ExecutorDispatcher {
@@ -113,12 +118,117 @@ impl ExecutorDispatcher {
         registry: ExecutorRegistry,
         repo_root: Option<PathBuf>,
     ) -> Self {
+        let (shutdown, _rx) = tokio::sync::watch::channel(false);
         ExecutorDispatcher {
             store,
             handle,
             context,
             registry,
             repo_root,
+            shutdown,
+            in_flight: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Signal the dispatcher to stop accepting new dispatches and cancel all in-flight runs.
+    ///
+    /// Idempotent. Works whether or not any runs are currently tracked.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.send_if_modified(|stopped| {
+            if *stopped {
+                false
+            } else {
+                *stopped = true;
+                true
+            }
+        });
+    }
+
+    /// Wait until every tracked in-flight worker task spawned by this dispatcher has finished.
+    ///
+    /// Never holds the internal task-list mutex across an `.await` point, and is cancel-safe:
+    /// if the returned future is dropped before completion (for instance when a shutdown grace
+    /// deadline elapses), any still-unfinished handles are returned to `self.in_flight` so a
+    /// subsequent [`Self::abort_and_settle`] or [`Self::abort_all`] can still abort them.
+    pub async fn wait_until_drained(&self) {
+        struct RestoreHandles<'a> {
+            in_flight: &'a Mutex<Vec<tokio::task::JoinHandle<()>>>,
+            current: Option<tokio::task::JoinHandle<()>>,
+            pending: Vec<tokio::task::JoinHandle<()>>,
+        }
+
+        impl Drop for RestoreHandles<'_> {
+            fn drop(&mut self) {
+                if self.current.is_none() && self.pending.is_empty() {
+                    return;
+                }
+                let mut guard = self.in_flight.lock();
+                if let Some(handle) = self.current.take() {
+                    if !handle.is_finished() {
+                        guard.push(handle);
+                    }
+                }
+                guard.extend(self.pending.drain(..).filter(|h| !h.is_finished()));
+            }
+        }
+
+        let mut restore = RestoreHandles {
+            in_flight: &self.in_flight,
+            current: None,
+            pending: Vec::new(),
+        };
+
+        loop {
+            {
+                let mut guard = self.in_flight.lock();
+                guard.retain(|h| !h.is_finished());
+                if guard.is_empty() {
+                    break;
+                }
+                restore.pending = std::mem::take(&mut *guard);
+            }
+            while let Some(handle) = restore.pending.pop() {
+                restore.current = Some(handle);
+                if let Some(active) = restore.current.as_mut() {
+                    let res = active.await;
+                    restore.current = None;
+                    if let Err(err) = res {
+                        if !err.is_cancelled() {
+                            tracing::warn!(error = %err, "in-flight worker task exited abnormally");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Signal shutdown, abort every tracked in-flight worker task, and wait up to `settle_grace`
+    /// for them to unwind and drop their owned resources (including child process groups).
+    pub async fn abort_and_settle(&self, settle_grace: Duration) {
+        self.begin_shutdown();
+        let handles = {
+            let mut guard = self.in_flight.lock();
+            guard.retain(|h| !h.is_finished());
+            for handle in guard.iter() {
+                handle.abort();
+            }
+            std::mem::take(&mut *guard)
+        };
+        let _ = tokio::time::timeout(settle_grace, async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
+    }
+
+    /// Synchronously signal shutdown and abort every tracked in-flight worker task without
+    /// waiting for them to finish. Intended for `Drop` paths.
+    pub fn abort_all(&self) {
+        self.begin_shutdown();
+        let mut guard = self.in_flight.lock();
+        for handle in guard.drain(..) {
+            handle.abort();
         }
     }
 
@@ -172,6 +282,10 @@ impl ExecutorDispatcher {
         actor: ParticipantId,
         completion: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> tm_types::Result<Vec<Event>> {
+        if *self.shutdown.borrow() {
+            return Err(tm_types::TmError::conflict("dispatcher is shutting down"));
+        }
+
         let executor = if t.executor.human_required {
             self.registry.human()
         } else {
@@ -234,7 +348,8 @@ impl ExecutorDispatcher {
         let store = self.store.clone();
         let context = self.context.clone();
         let repo_root = self.repo_root.clone();
-        self.handle.spawn(async move {
+        let shutdown_rx = self.shutdown.subscribe();
+        let join_handle = self.handle.spawn(async move {
             run_and_report(
                 store,
                 context,
@@ -245,6 +360,7 @@ impl ExecutorDispatcher {
                 lease_id,
                 ttl_seconds,
                 repo_root,
+                shutdown_rx,
             )
             .await;
             if let Some(tx) = completion {
@@ -253,6 +369,81 @@ impl ExecutorDispatcher {
                 let _ = tx.send(());
             }
         });
+        let mut guard = self.in_flight.lock();
+        guard.retain(|h| !h.is_finished());
+        guard.push(join_handle);
+    }
+}
+
+/// Aborts an owned background [`tokio::task::JoinHandle`] if dropped before being explicitly
+/// stopped and joined, so aborting a worker task never orphans its lease heartbeat task.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        AbortOnDrop(Some(handle))
+    }
+
+    async fn stop_and_join(mut self, stop_tx: tokio::sync::oneshot::Sender<()>) {
+        let _ = stop_tx.send(());
+        if let Some(handle) = self.0.as_mut() {
+            let _ = handle.await;
+            self.0 = None;
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Resolve only when [`ExecutorDispatcher::begin_shutdown`] explicitly sets the shutdown flag to
+/// `true`.
+///
+/// If the dispatcher is dropped without calling `begin_shutdown` (for example, a one-shot
+/// `SchedulerLoop::new(...).with_dispatcher(dispatcher).tick(...)` whose dispatched runs are
+/// meant to complete in the background), `watch::Receiver::wait_for` returns `Err(RecvError)`
+/// while the stored value remains `false`; pending forever in that case avoids spuriously
+/// cancelling those runs.
+async fn wait_for_shutdown(shutdown_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    if shutdown_rx.wait_for(|&stopped| stopped).await.is_err() {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Release an in-flight worker's lease cleanly during cooperative shutdown, returning the ticket
+/// from `Leased`/`Running` to `Ready` while tolerating benign races (e.g. if the worker submitted
+/// or the lease expired concurrently).
+fn release_lease_on_shutdown(
+    store: &Store,
+    ticket: &TicketId,
+    lease_id: &LeaseId,
+    holder: ParticipantId,
+) {
+    match store.release(lease_id, holder) {
+        Ok(_) => {
+            tracing::info!(%ticket, %lease_id, "released in-flight lease on shutdown");
+        }
+        Err(tm_types::TmError::NotFound { .. } | tm_types::TmError::InvalidTransition(_)) => {
+            tracing::debug!(
+                %ticket,
+                %lease_id,
+                "lease already released or ticket already transitioned on shutdown"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(%ticket, %lease_id, error = %err, "failed to release lease on shutdown");
+        }
     }
 }
 
@@ -279,7 +470,8 @@ fn heartbeat_interval(ttl_seconds: u32) -> Duration {
 }
 
 /// The background task body: compile the pack, run the executor while a heartbeat task keeps
-/// the lease alive, then report the outcome.
+/// the lease alive, then report the outcome (or release the lease cleanly if cancelled by
+/// cooperative shutdown).
 #[allow(clippy::too_many_arguments)]
 async fn run_and_report(
     store: Arc<Store>,
@@ -291,7 +483,13 @@ async fn run_and_report(
     lease_id: LeaseId,
     ttl_seconds: u32,
     repo_root: Option<PathBuf>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
+    if *shutdown_rx.borrow() {
+        release_lease_on_shutdown(&store, &ticket, &lease_id, holder);
+        return;
+    }
+
     let harness_epoch = match store.harness_epochs() {
         Ok(epochs) => epochs.last().map_or(0, |epoch| epoch.epoch),
         Err(error) => {
@@ -302,6 +500,10 @@ async fn run_and_report(
     let pack = match context.compile(&ticket) {
         Ok(pack) => pack,
         Err(e) => {
+            if *shutdown_rx.borrow() {
+                release_lease_on_shutdown(&store, &ticket, &lease_id, holder);
+                return;
+            }
             if let Err(store_err) = store.record_failure(
                 &ticket,
                 FailureClass::Other,
@@ -314,8 +516,13 @@ async fn run_and_report(
         }
     };
 
+    if *shutdown_rx.borrow() {
+        release_lease_on_shutdown(&store, &ticket, &lease_id, holder);
+        return;
+    }
+
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let heartbeat_task = {
+    let heartbeat_task = AbortOnDrop::new({
         let store = store.clone();
         let holder = holder.clone();
         let lease_id = lease_id.clone();
@@ -323,6 +530,8 @@ async fn run_and_report(
         tokio::spawn(async move {
             loop {
                 tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
                     _ = tokio::time::sleep(interval) => {
                         // Heartbeat the exact lease this run acquired, never re-derived from a
                         // live view: `Store::acquire_lease` keeps prior leases for the same
@@ -334,11 +543,10 @@ async fn run_and_report(
                             break;
                         }
                     }
-                    _ = &mut stop_rx => break,
                 }
             }
         })
-    };
+    });
 
     let task = ExecutorTask {
         ticket: ticket.clone(),
@@ -352,11 +560,43 @@ async fn run_and_report(
         session: None,
     };
 
-    let result = executor.execute(task).await;
-    let _ = stop_tx.send(());
-    let _ = heartbeat_task.await;
+    let result = {
+        let mut exec_fut = executor.execute(task);
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => None,
+            res = &mut exec_fut => Some(res),
+        }
+    };
+    heartbeat_task.stop_and_join(stop_tx).await;
 
-    report_outcome(&store, &ticket, &t, result, holder, repo_root.as_deref()).await;
+    let Some(result) = result else {
+        release_lease_on_shutdown(&store, &ticket, &lease_id, holder);
+        return;
+    };
+
+    if matches!(
+        report_outcome(
+            &store,
+            &ticket,
+            &t,
+            result,
+            holder.clone(),
+            repo_root.as_deref(),
+            &mut shutdown_rx,
+        )
+        .await,
+        OutcomeReport::CancelledOnShutdown
+    ) {
+        release_lease_on_shutdown(&store, &ticket, &lease_id, holder);
+    }
+}
+
+/// Whether [`report_outcome`] completed normally or was interrupted by cooperative shutdown during
+/// automatic verification.
+enum OutcomeReport {
+    Completed,
+    CancelledOnShutdown,
 }
 
 /// Translate an [`Executor::execute`] result into `Store::submit`/`Store::record_failure`,
@@ -383,7 +623,8 @@ async fn report_outcome(
     result: tm_types::Result<ExecutorOutcome>,
     holder: ParticipantId,
     repo_root: Option<&std::path::Path>,
-) {
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> OutcomeReport {
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(e) => {
@@ -392,7 +633,7 @@ async fn report_outcome(
             {
                 tracing::warn!(%ticket, error = %store_err, "record_failure after executor error also failed");
             }
-            return;
+            return OutcomeReport::Completed;
         }
     };
 
@@ -408,7 +649,7 @@ async fn report_outcome(
                 ) {
                     tracing::warn!(%ticket, error = %store_err, "record_failure after return-scope violation also failed");
                 }
-                return;
+                return OutcomeReport::Completed;
             }
             match store.store_artifact(
                 ArtifactKind::Patch,
@@ -453,7 +694,7 @@ async fn report_outcome(
                     ) {
                         tracing::warn!(%ticket, error = %store_err, "record_failure after patch-storage failure also failed");
                     }
-                    return;
+                    return OutcomeReport::Completed;
                 }
             }
         }
@@ -468,7 +709,7 @@ async fn report_outcome(
             ) {
                 tracing::warn!(%ticket, error = %store_err, "record_failure for evidence-less success also failed");
             }
-            return;
+            return OutcomeReport::Completed;
         }
 
         let current_state = store
@@ -504,15 +745,21 @@ async fn report_outcome(
             .view()
             .ok()
             .and_then(|v| v.tickets.get(ticket).map(|t| t.state));
-        if post_state == Some(TicketState::Submitted) {
-            run_automatic_verification(store, ticket, t, repo_root).await;
+        if post_state == Some(TicketState::Submitted)
+            && matches!(
+                run_automatic_verification(store, ticket, t, repo_root, shutdown_rx).await,
+                VerificationOutcome::Cancelled
+            )
+        {
+            return OutcomeReport::CancelledOnShutdown;
         }
-        return;
+        return OutcomeReport::Completed;
     };
 
     if let Err(store_err) = store.record_failure(ticket, failure.class, failure.detail, holder) {
         tracing::warn!(%ticket, error = %store_err, "record_failure for a classified executor failure also failed");
     }
+    OutcomeReport::Completed
 }
 
 /// The argv of every [`Predicate::CommandSucceeds`] leaf named anywhere in `t.success`
@@ -547,15 +794,90 @@ const VERIFICATION_ENV_ALLOWLIST: &[&str] = &[
     "TZ",
 ];
 
+/// Send `SIGKILL` to an owned Unix process group headed by `pid` (spawned with
+/// `Command::process_group(0)`). Must be called strictly before reaping the direct child so the
+/// OS cannot have recycled `pid` or its process group ID.
+#[cfg(unix)]
+fn signal_owned_process_group_kill(pid: u32) {
+    // pid 0 and 1 would make `-PID` mean "my own group" or "every process I may signal".
+    if pid <= 1 {
+        return;
+    }
+    let target = format!("-{pid}");
+    // `--` is load-bearing so `kill` never parses `-PID` as an option flag.
+    let result = std::process::Command::new("kill")
+        .args(["-s", "KILL", "--", &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let status = match result {
+        Ok(status) => Ok(status),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::process::Command::new("/bin/kill")
+                .args(["-s", "KILL", "--", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        }
+        Err(err) => Err(err),
+    };
+    if let Err(err) = status {
+        tracing::warn!(pid, error = %err, "failed to invoke kill for verification process group");
+    }
+}
+
+/// RAII wrapper around a spawned verification [`tokio::process::Child`] in its own Unix process
+/// group (`process_group(0)`).
+struct OwnedProcessGroupChild {
+    child: tokio::process::Child,
+}
+
+impl OwnedProcessGroupChild {
+    fn new(child: tokio::process::Child) -> Self {
+        OwnedProcessGroupChild { child }
+    }
+
+    async fn kill(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            signal_owned_process_group_kill(pid);
+        }
+        let _ = self.child.kill().await;
+    }
+}
+
+impl Drop for OwnedProcessGroupChild {
+    fn drop(&mut self) {
+        if let Some(pid) = self.child.id() {
+            #[cfg(unix)]
+            signal_owned_process_group_kill(pid);
+            #[cfg(not(unix))]
+            let _ = pid;
+            let _ = self.child.start_kill();
+            let _ = self.child.try_wait();
+        }
+    }
+}
+
 /// A tokio command for `program args` in `root` with a cleared environment plus
-/// [`VERIFICATION_ENV_ALLOWLIST`].
+/// [`VERIFICATION_ENV_ALLOWLIST`], isolated in its own Unix process group and killed on drop.
 fn verification_command(
     program: &str,
     args: &[String],
     root: &std::path::Path,
 ) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args).current_dir(root).env_clear();
+    cmd.args(args)
+        .current_dir(root)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     for key in VERIFICATION_ENV_ALLOWLIST {
         if let Ok(value) = std::env::var(key) {
             cmd.env(key, value);
@@ -564,9 +886,82 @@ fn verification_command(
     cmd
 }
 
+enum CommandRunOutcome {
+    Completed(std::io::Result<std::process::Output>),
+    Cancelled,
+}
+
+async fn run_verification_command(
+    program: &str,
+    args: &[String],
+    root: &std::path::Path,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> CommandRunOutcome {
+    if *shutdown_rx.borrow() {
+        return CommandRunOutcome::Cancelled;
+    }
+    let mut cmd = verification_command(program, args, root);
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return CommandRunOutcome::Completed(Err(err)),
+    };
+    let mut guard = OwnedProcessGroupChild::new(child);
+    let stdout = guard.child.stdout.take();
+    let stderr = guard.child.stderr.take();
+
+    let read_stdout = async move {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    let read_stderr = async move {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_end(&mut buf).await;
+        }
+        buf
+    };
+
+    let wait_outcome = {
+        let wait_all = async {
+            // Drain stdout and stderr concurrently BEFORE reaping `guard.child`: if the direct
+            // child exits while a grandchild still holds stdout/stderr open, leaving the direct
+            // child unreaped keeps its PID/PGID pinned by the OS so `guard.kill()` on shutdown
+            // can still kill the entire process group safely without PID-reuse risk.
+            let (stdout_bytes, stderr_bytes) = tokio::join!(read_stdout, read_stderr);
+            let status = guard.child.wait().await;
+            status.map(|status| std::process::Output {
+                status,
+                stdout: stdout_bytes,
+                stderr: stderr_bytes,
+            })
+        };
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(shutdown_rx) => None,
+            output = wait_all => Some(output),
+        }
+    };
+
+    match wait_outcome {
+        Some(output) => CommandRunOutcome::Completed(output),
+        None => {
+            guard.kill().await;
+            CommandRunOutcome::Cancelled
+        }
+    }
+}
+
+enum VerificationOutcome {
+    Completed,
+    Cancelled,
+}
+
 /// After a submit leaves `ticket` in `Submitted`, run every command
 /// [`verification_commands`] finds in `t.success`, directly (never through a shell), in
-/// `repo_root`, as [`ParticipantId::system`] (`SPEC.md:721-724`'s "verification separation" —
+/// `repo_root`, as [`ParticipantId::system`] (`SPEC.md` §721-724's "verification separation" —
 /// this is deterministic machinery, not a worker certifying its own work). A pass is recorded as
 /// [`EvidenceKind::CommandOutput`] evidence and moves a passing ticket through `Verifying` into
 /// `Auditing`; a failure is routed through
@@ -585,17 +980,18 @@ async fn run_automatic_verification(
     ticket: &TicketId,
     t: &Ticket,
     repo_root: Option<&std::path::Path>,
-) {
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> VerificationOutcome {
     let commands = verification_commands(t);
     if commands.is_empty() {
-        return;
+        return VerificationOutcome::Completed;
     }
     let Some(root) = repo_root else {
         tracing::debug!(
             %ticket,
             "ticket names automatic verification commands but no repo root is configured; skipping"
         );
-        return;
+        return VerificationOutcome::Completed;
     };
 
     let mut all_passed = true;
@@ -615,8 +1011,16 @@ async fn run_automatic_verification(
             ));
             continue;
         }
-        match verification_command(program, args, root).output().await {
-            Ok(output) => {
+        match run_verification_command(program, args, root, shutdown_rx).await {
+            CommandRunOutcome::Cancelled => {
+                tracing::info!(
+                    %ticket,
+                    command = %rendered,
+                    "cancelled automatic verification command on shutdown"
+                );
+                return VerificationOutcome::Cancelled;
+            }
+            CommandRunOutcome::Completed(Ok(output)) => {
                 all_passed &= output.status.success();
                 transcript.push_str(&format!(
                     "$ {rendered}\nexit code: {}\n{}{}\n",
@@ -625,7 +1029,7 @@ async fn run_automatic_verification(
                     String::from_utf8_lossy(&output.stderr),
                 ));
             }
-            Err(e) => {
+            CommandRunOutcome::Completed(Err(e)) => {
                 all_passed = false;
                 transcript.push_str(&format!("$ {rendered}\ncould not run this check: {e}\n"));
             }
@@ -676,12 +1080,12 @@ async fn run_automatic_verification(
             ParticipantId::system(),
         ) {
             tracing::warn!(%ticket, error = %e, "couldn't start automatic verification");
-            return;
+            return VerificationOutcome::Completed;
         }
         if let Err(e) = store.verify(ticket, ticket, true, None, ParticipantId::system()) {
             tracing::warn!(%ticket, error = %e, "couldn't record automatic verification pass");
         }
-        return;
+        return VerificationOutcome::Completed;
     }
 
     let tail: String = transcript
@@ -697,6 +1101,7 @@ async fn run_automatic_verification(
     if let Err(e) = store.fail_automatic_verification(ticket, reason) {
         tracing::warn!(%ticket, error = %e, "couldn't send the ticket back to retry after a failed automatic verification");
     }
+    VerificationOutcome::Completed
 }
 
 #[cfg(test)]
@@ -1177,5 +1582,439 @@ mod tests {
             TicketState::Auditing,
             "the secret leaked into the verification command's environment"
         );
+    }
+
+    struct BlockingExecutor {
+        entered: Arc<tokio::sync::Notify>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl Executor for BlockingExecutor {
+        fn id(&self) -> &str {
+            "blocking-exec"
+        }
+
+        fn capabilities(&self) -> tm_core::ExecutorCapabilities {
+            tm_core::ExecutorCapabilities {
+                streaming: false,
+                tool_use: true,
+                patch_output: false,
+                interactive: false,
+                accepts_context_pack: true,
+                sandboxed: true,
+                max_context_tokens: None,
+                cost_class: tm_core::CostClass::Cheap,
+            }
+        }
+
+        async fn execute(&self, _task: ExecutorTask) -> tm_types::Result<ExecutorOutcome> {
+            struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _flag = DropFlag(Arc::clone(&self.dropped));
+            self.entered.notify_one();
+            std::future::pending::<tm_types::Result<ExecutorOutcome>>().await
+        }
+
+        async fn cancel(&self, _handle: &tm_core::ExecutionHandle) -> tm_types::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_in_flight_executor_releases_lease_and_rejects_new_dispatches() {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::epoch());
+        let (_dir, store) = open_store(clock);
+        let t1 = create_ready_ticket_with_success(&store, vec![]);
+        let t2 = create_ready_ticket_with_success(&store, vec![]);
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exec = Arc::new(BlockingExecutor {
+            entered: Arc::clone(&entered),
+            dropped: Arc::clone(&dropped),
+        });
+        let mut registry = ExecutorRegistry::new(exec.clone());
+        registry.register(Role::CoderFast, exec);
+        let dispatcher = ExecutorDispatcher::new(
+            store.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(FixedContextPack),
+            registry,
+            None,
+        );
+
+        let ticket1 = store.view().expect("view").tickets[&t1].clone();
+        dispatcher
+            .dispatch(&t1, &ticket1, 60, ParticipantId::system())
+            .expect("dispatch t1");
+
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("blocking executor should enter execute");
+        {
+            let view = store.view().expect("view");
+            assert_eq!(view.tickets[&t1].state, TicketState::Running);
+            assert_eq!(view.leases.len(), 1);
+        }
+
+        dispatcher.begin_shutdown();
+
+        let ticket2 = store.view().expect("view").tickets[&t2].clone();
+        let rejected = dispatcher
+            .dispatch(&t2, &ticket2, 60, ParticipantId::system())
+            .expect_err("dispatch must reject once shutting down");
+        assert!(
+            matches!(rejected, tm_types::TmError::Conflict(_)),
+            "expected Conflict when shutting down, got {rejected:?}"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), dispatcher.wait_until_drained())
+            .await
+            .expect("dispatcher should drain cleanly once shutdown begins");
+
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "in-flight executor future should be dropped on shutdown"
+        );
+        let view = store.view().expect("view");
+        assert_eq!(
+            view.tickets[&t1].state,
+            TicketState::Ready,
+            "cancelled worker's ticket should return to Ready"
+        );
+        assert!(
+            view.leases.is_empty(),
+            "cancelled worker's lease should be released cleanly: {:?}",
+            view.leases
+        );
+        assert_eq!(view.tickets[&t2].state, TicketState::Ready);
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_zero_in_flight_tasks_still_rejects_new_dispatches() {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::epoch());
+        let (_dir, store) = open_store(clock);
+        let t1 = create_ready_ticket_with_success(&store, vec![]);
+
+        let exec = SucceedingExecutor::new("idle-exec", store.clone());
+        let mut registry = ExecutorRegistry::new(exec.clone());
+        registry.register(Role::CoderFast, exec);
+        let dispatcher = ExecutorDispatcher::new(
+            store.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(FixedContextPack),
+            registry,
+            None,
+        );
+
+        dispatcher.begin_shutdown();
+        let ticket1 = store.view().expect("view").tickets[&t1].clone();
+        let err = dispatcher
+            .dispatch(&t1, &ticket1, 60, ParticipantId::system())
+            .expect_err("dispatch after idle shutdown must fail");
+        assert!(matches!(err, tm_types::TmError::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn dropping_dispatcher_without_begin_shutdown_does_not_cancel_dispatched_run() {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::epoch());
+        let (_dir, store) = open_store(clock);
+        let t1 = create_ready_ticket_with_success(&store, vec![]);
+
+        let exec = SucceedingExecutor::new("detached-exec", store.clone());
+        let mut registry = ExecutorRegistry::new(exec.clone());
+        registry.register(Role::CoderFast, exec);
+        let dispatcher = ExecutorDispatcher::new(
+            store.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(FixedContextPack),
+            registry,
+            None,
+        );
+        let ticket1 = store.view().expect("view").tickets[&t1].clone();
+        let (_events, rx) = dispatcher
+            .dispatch_with_completion(&t1, &ticket1, 60, ParticipantId::system())
+            .expect("dispatch");
+        drop(dispatcher);
+
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("dispatched run should complete after dispatcher drop without begin_shutdown")
+            .expect("completion channel resolved");
+        let view = store.view().expect("view");
+        assert_eq!(view.tickets[&t1].state, TicketState::Submitted);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_cancels_running_verification_command_and_kills_process_group() {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::epoch());
+        let (dir, store) = open_store(clock);
+        let marker = dir.path().join("verify-pids.txt");
+        let tmp_marker = dir.path().join("verify-pids.tmp");
+        let script = format!(
+            "sleep 60 </dev/null >/dev/null 2>&1 & gpid=$!; printf '%s %s\\n' \"$$\" \"$gpid\" > '{}'; mv '{}' '{}'; wait \"$gpid\"",
+            tmp_marker.display(),
+            tmp_marker.display(),
+            marker.display()
+        );
+        let ticket = create_ready_ticket_with_success(
+            &store,
+            vec![Predicate::CommandSucceeds {
+                command: vec!["/bin/sh".to_string(), "-c".to_string(), script],
+            }],
+        );
+
+        let executor =
+            SucceedingExecutor::new_submitting_mid_run("verify-cancel-exec", store.clone());
+        let mut registry = ExecutorRegistry::new(executor.clone());
+        registry.register(Role::CoderFast, executor);
+        let dispatcher = ExecutorDispatcher::new(
+            store.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(FixedContextPack),
+            registry,
+            Some(dir.path().to_path_buf()),
+        );
+        let t = store.view().expect("view").tickets[&ticket].clone();
+        dispatcher
+            .dispatch(&ticket, &t, 60, ParticipantId::system())
+            .expect("dispatch");
+
+        let (child_pid, grand_pid) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(&marker) {
+                    let mut parts = raw.split_whitespace();
+                    if let (Some(c), Some(g)) = (
+                        parts.next().and_then(|s| s.parse::<u32>().ok()),
+                        parts.next().and_then(|s| s.parse::<u32>().ok()),
+                    ) {
+                        break (c, g);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("verification command should spawn and write pids");
+
+        let pid_alive = |pid: u32| -> bool {
+            pid > 1
+                && std::process::Command::new("kill")
+                    .args(["-0", "--", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+        };
+        struct PidCleanup(Vec<u32>);
+        impl Drop for PidCleanup {
+            fn drop(&mut self) {
+                for &pid in &self.0 {
+                    if pid > 1 {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-s", "KILL", "--", &pid.to_string()])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
+            }
+        }
+        let _cleanup = PidCleanup(vec![child_pid, grand_pid]);
+        assert!(pid_alive(child_pid));
+        assert!(pid_alive(grand_pid));
+
+        dispatcher.begin_shutdown();
+        tokio::time::timeout(Duration::from_secs(3), dispatcher.wait_until_drained())
+            .await
+            .expect("dispatcher should cancel verification command and drain");
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !pid_alive(child_pid) && !pid_alive(grand_pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("verification child and grandchild must both be dead");
+
+        let view = store.view().expect("view");
+        let after = &view.tickets[&ticket];
+        assert_eq!(
+            after.state,
+            TicketState::Submitted,
+            "shutdown-cancelled verification must not record a bogus failure"
+        );
+        assert!(after.failures.is_empty());
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_stop_and_join_aborts_task_if_cancelled_mid_await() {
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let dropped_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered = Arc::new(tokio::sync::Notify::new());
+
+        struct NotifyDrop {
+            notify: Arc<tokio::sync::Notify>,
+            flag: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for NotifyDrop {
+            fn drop(&mut self) {
+                self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.notify.notify_one();
+            }
+        }
+
+        let task_entered = Arc::clone(&entered);
+        let task_dropped = Arc::clone(&dropped);
+        let task_flag = Arc::clone(&dropped_flag);
+        let handle = tokio::spawn(async move {
+            let _guard = NotifyDrop {
+                notify: task_dropped,
+                flag: task_flag,
+            };
+            task_entered.notify_one();
+            std::future::pending::<()>().await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("owned task should start");
+
+        let guard = AbortOnDrop::new(handle);
+        let (stop_tx, _stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(30), guard.stop_and_join(stop_tx))
+                .await
+                .is_err();
+        assert!(timed_out, "stop_and_join should time out while task hangs");
+
+        if !dropped_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::timeout(Duration::from_secs(2), dropped.notified())
+                .await
+                .expect("cancelling stop_and_join mid-await must abort the owned task on drop");
+        }
+        assert!(dropped_flag.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_kills_verification_grandchild_holding_stdout_after_direct_child_exits() {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::epoch());
+        let (dir, store) = open_store(clock);
+        let marker = dir.path().join("verify-zombie-pids.txt");
+        let tmp_marker = dir.path().join("verify-zombie-pids.tmp");
+        // Grandchild deliberately inherits stdout/stderr (no redirection) while the direct shell
+        // exits immediately, leaving stdout open until the grandchild dies.
+        let script = format!(
+            "sleep 60 & gpid=$!; printf '%s %s\\n' \"$$\" \"$gpid\" > '{}'; mv '{}' '{}'; exit 0",
+            tmp_marker.display(),
+            tmp_marker.display(),
+            marker.display()
+        );
+        let ticket = create_ready_ticket_with_success(
+            &store,
+            vec![Predicate::CommandSucceeds {
+                command: vec!["/bin/sh".to_string(), "-c".to_string(), script],
+            }],
+        );
+
+        let executor =
+            SucceedingExecutor::new_submitting_mid_run("verify-zombie-exec", store.clone());
+        let mut registry = ExecutorRegistry::new(executor.clone());
+        registry.register(Role::CoderFast, executor);
+        let dispatcher = ExecutorDispatcher::new(
+            store.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(FixedContextPack),
+            registry,
+            Some(dir.path().to_path_buf()),
+        );
+        let t = store.view().expect("view").tickets[&ticket].clone();
+        dispatcher
+            .dispatch(&ticket, &t, 60, ParticipantId::system())
+            .expect("dispatch");
+
+        let (child_pid, grand_pid) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(&marker) {
+                    let mut parts = raw.split_whitespace();
+                    if let (Some(c), Some(g)) = (
+                        parts.next().and_then(|s| s.parse::<u32>().ok()),
+                        parts.next().and_then(|s| s.parse::<u32>().ok()),
+                    ) {
+                        break (c, g);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("verification command should spawn and write pids");
+
+        let pid_alive = |pid: u32| -> bool {
+            pid > 1
+                && std::process::Command::new("kill")
+                    .args(["-0", "--", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+        };
+        struct PidCleanup(Vec<u32>);
+        impl Drop for PidCleanup {
+            fn drop(&mut self) {
+                for &pid in &self.0 {
+                    if pid > 1 {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-s", "KILL", "--", &pid.to_string()])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
+            }
+        }
+        let _cleanup = PidCleanup(vec![child_pid, grand_pid]);
+        assert!(pid_alive(grand_pid));
+
+        // Give the direct shell a moment to exit and become an unreaped zombie while the
+        // grandchild holds stdout open.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        dispatcher.begin_shutdown();
+        tokio::time::timeout(Duration::from_secs(3), dispatcher.wait_until_drained())
+            .await
+            .expect("dispatcher should cancel verification grandchild and drain");
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !pid_alive(child_pid) && !pid_alive(grand_pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("verification zombie leader and stdout-holding grandchild must both be dead");
+
+        let view = store.view().expect("view");
+        let after = &view.tickets[&ticket];
+        assert_eq!(after.state, TicketState::Submitted);
+        assert!(after.failures.is_empty());
     }
 }
