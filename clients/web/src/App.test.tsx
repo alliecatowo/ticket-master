@@ -14,6 +14,8 @@ let posts: Array<{ url: string; body: unknown }>;
 let transitionResponse: (url: string, body: unknown) => Response;
 let pushEvent: ((ev: WireEvent) => void) | null;
 let closeEvents: (() => void) | null;
+let eventUrls: string[];
+let reviewFetchCount: number;
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -76,6 +78,8 @@ beforeEach(() => {
   transitionResponse = () => json({ events: [] });
   pushEvent = null;
   closeEvents = null;
+  eventUrls = [];
+  reviewFetchCount = 0;
   localStorage.clear();
   vi.stubGlobal(
     "fetch",
@@ -89,6 +93,7 @@ beforeEach(() => {
       }
       const reviewMatch = url.match(/^\/tickets\/([^/]+)\/review$/);
       if (reviewMatch) {
+        reviewFetchCount += 1;
         const id = decodeURIComponent(reviewMatch[1]);
         if (reviewResponse) return await reviewResponse(id);
         const rev = defaultReviewFor(id);
@@ -97,6 +102,7 @@ beforeEach(() => {
       if (url.startsWith("/state")) return json(snapshot);
       // An open SSE stream tests can push live events into via `pushEvent`.
       if (url.startsWith("/events")) {
+        eventUrls.push(url);
         const encoder = new TextEncoder();
         let closed = false;
         const stream = new ReadableStream<Uint8Array>({
@@ -757,5 +763,128 @@ describe("App", () => {
     renderAt("/backlog");
     await waitFor(() => expect(screen.getByTestId("backlog-view")).toBeInTheDocument());
     await waitFor(() => expect(screen.getByText("T-1")).toBeInTheDocument());
+  });
+
+  it("auto-recovers a failed /review fetch when the connection reconnects to live without manual Retry", async () => {
+    reviewResponse = () => json({ error: "internal", message: "server restarting" }, 503);
+
+    renderAt("/review");
+    const card = await screen.findByTestId("review-T-2");
+    await within(card).findByTestId("review-error");
+    expect(within(card).getByTestId("action-accept")).toBeDisabled();
+    expect(within(card).getByTestId("action-reject")).toBeDisabled();
+    await waitFor(() => expect(closeEvents).not.toBeNull());
+
+    // Simulate server drop -> status becomes "reconnecting".
+    closeEvents!();
+    const banner = await screen.findByTestId("connection-banner");
+    expect(screen.getByTestId("connection-status")).toHaveTextContent("Reconnecting");
+
+    // Server comes back up and answers GET /tickets/T-2/review cleanly.
+    reviewResponse = null;
+    fireEvent.click(within(banner).getByRole("button", { name: "Retry now" }));
+
+    // Reconnecting to "live" auto-recovers /review without clicking the review card's Retry button.
+    await waitFor(() => expect(screen.getByTestId("connection-status")).toHaveTextContent("Live"));
+    await within(card).findByText("Added login page and session cookie.");
+    expect(within(card).queryByTestId("review-error")).toBeNull();
+    expect(within(card).getByTestId("submission-evidence")).toHaveTextContent("ART-000000000002");
+    await waitFor(() => expect(within(card).getByTestId("action-accept")).toBeEnabled());
+    expect(within(card).getByTestId("action-reject")).toBeEnabled();
+  });
+
+  it("keeps a pinned submitted review and Send Back draft intact across disconnect/reconnect and surfaces stale banner on offline resubmission without duplicate evidence", async () => {
+    renderAt("/review");
+    const card = await screen.findByTestId("review-T-2");
+    await within(card).findByText("Added login page and session cookie.");
+    await waitFor(() => expect(pushEvent).not.toBeNull());
+    await waitFor(() => expect(within(card).getByTestId("action-reject")).toBeEnabled());
+    expect(reviewFetchCount).toBe(1);
+
+    // Advance history cursor to head 10 and open a Send Back draft bound to candidate A.
+    pushEvent!(
+      event({
+        seq: 10,
+        kind: "ticket.submitted",
+        subject: "T-2",
+        payload: { ticket: "T-2", summary: "Added login page and session cookie." },
+      }),
+    );
+    fireEvent.click(within(card).getByTestId("action-reject"));
+    fireEvent.change(within(card).getByLabelText("What should the next attempt fix?"), {
+      target: { value: "draft surviving server restart" },
+    });
+
+    // Server drops unexpectedly -> status becomes "reconnecting".
+    closeEvents!();
+    const banner = await screen.findByTestId("connection-banner");
+    expect(screen.getByTestId("connection-status")).toHaveTextContent("Reconnecting");
+
+    // While disconnected, an offline resubmission B lands at seq 14 with ART-B-00000014.
+    const t2Attempt2 = ticket({ id: "T-2", objective: "add a login page", state: "submitted", attempts: 2 });
+    const evidenceA = makeEvidence({ ticket: "T-2", artifact: "ART-000000000002" });
+    const evidenceB = makeEvidence({ ticket: "T-2", artifact: "ART-B-00000014" });
+    snapshot = stateSnapshot({
+      head: 15,
+      tickets: snapshot.tickets.map((item) => (item.id === "T-2" ? t2Attempt2 : item)),
+      evidence: [evidenceA, evidenceB],
+    });
+    reviews.set("T-2", {
+      ticket: t2Attempt2,
+      submission: {
+        seq: 14,
+        summary: "Offline resubmission B after restart",
+        evidence: [evidenceB],
+      },
+    });
+
+    // Reconnect: status returns to "live" and SSE resumes from cursor 10.
+    fireEvent.click(within(banner).getByRole("button", { name: "Retry now" }));
+    await waitFor(() => expect(screen.getByTestId("connection-status")).toHaveTextContent("Live"));
+    await waitFor(() => expect(eventUrls).toHaveLength(2));
+    expect(eventUrls[1]).toBe("/events?from=10");
+
+    // Replay offline events (plus a live re-attach of the same artifact) over the reconnected SSE stream.
+    pushEvent!(event({ seq: 11, kind: "ticket.state_changed", subject: "T-2", payload: { ticket: "T-2", from: "submitted", to: "recovery" } }));
+    pushEvent!(event({ seq: 12, kind: "ticket.state_changed", subject: "T-2", payload: { ticket: "T-2", from: "recovery", to: "ready" } }));
+    pushEvent!(event({ seq: 13, kind: "ticket.state_changed", subject: "T-2", payload: { ticket: "T-2", from: "ready", to: "running" } }));
+    pushEvent!(event({ seq: 14, kind: "ticket.submitted", subject: "T-2", payload: { ticket: "T-2", summary: "Offline resubmission B after restart" } }));
+    pushEvent!(event({ seq: 15, kind: "ticket.state_changed", subject: "T-2", payload: { ticket: "T-2", from: "running", to: "submitted" } }));
+    pushEvent!(
+      event({
+        seq: 16,
+        kind: "ticket.updated",
+        subject: "T-2",
+        payload: {
+          ticket: "T-2",
+          fields: {
+            evidence_attached: {
+              kind: "review",
+              artifact: "ART-B-00000014",
+              summary: "submission evidence",
+            },
+          },
+        },
+      }),
+    );
+
+    // Pinned review must NOT auto-refetch or drop the Send Back draft; stale banner surfaces instead.
+    const staleBanner = await within(card).findByTestId("review-stale-banner");
+    expect(reviewFetchCount).toBe(1);
+    expect(within(card).getByTestId("submission-summary")).toHaveTextContent("Added login page and session cookie.");
+    const pinnedItems = within(within(card).getByTestId("submission-evidence")).getAllByRole("listitem");
+    expect(pinnedItems).toHaveLength(1);
+    expect(pinnedItems[0]).toHaveTextContent("ART-000000000002");
+    expect(within(card).getByLabelText("What should the next attempt fix?")).toHaveValue(
+      "draft surviving server restart",
+    );
+
+    // Explicitly loading the latest submission switches cleanly to B with zero duplicate evidence.
+    fireEvent.click(within(staleBanner).getByRole("button", { name: "Load latest submission" }));
+    await within(card).findByText("Offline resubmission B after restart");
+    const refreshedItems = within(within(card).getByTestId("submission-evidence")).getAllByRole("listitem");
+    expect(refreshedItems).toHaveLength(1);
+    expect(refreshedItems[0]).toHaveTextContent("ART-B-00000014");
+    expect(within(card).queryByTestId("review-stale-banner")).toBeNull();
   });
 });

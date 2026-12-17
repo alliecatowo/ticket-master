@@ -53,7 +53,7 @@ export function useTicketReview(
   options: UseTicketReviewOptions = {},
 ): TicketReviewState {
   const enabled = options.enabled ?? true;
-  const { client, store } = useTicketmaster();
+  const { client, store, status } = useTicketmaster();
 
   const [loadedTicketId, setLoadedTicketId] = useState<TicketId | undefined>(ticketId);
   const [review, setReview] = useState<TicketReview | null>(null);
@@ -85,6 +85,7 @@ export function useTicketReview(
   const liveStateRef = useRef(liveState);
   liveStateRef.current = liveState;
   const lastAutoFetchKeyRef = useRef<string | null>(null);
+  const prevStatusRef = useRef(status);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -153,6 +154,22 @@ export function useTicketReview(
       requestSeqRef.current += 1;
     };
   }, [ticketId, enabled, fetchReview]);
+
+  // Auto-recover failed or stuck pre-reconnect `/review` fetches when the connection returns to
+  // `"live"`, without ever auto-swapping a pinned `submitted` review snapshot.
+  useEffect(() => {
+    const prevStatus = prevStatusRef.current;
+    prevStatusRef.current = status;
+    const wasNotLive = prevStatus !== "live";
+    if (!wasNotLive || status !== "live") return;
+    if (!ticketId || !enabled || pinned) return;
+    const wasReconnecting = prevStatus === "reconnecting";
+    const recoverError = !loading && error !== null;
+    const supersedeStuckFetch = wasReconnecting && loading && review === null;
+    if (!recoverError && !supersedeStuckFetch) return;
+    lastAutoFetchKeyRef.current = null;
+    void fetchReview(ticketId, { clearDecided: review === null });
+  }, [status, ticketId, enabled, pinned, loading, error, review, fetchReview]);
 
   // Auto-fetch ONLY when NOT pinned (e.g., watching a running ticket on TicketView that just
   // submitted, or a later attempt arriving after this tab's own decision). Never auto-swap
