@@ -1125,6 +1125,7 @@ impl Store {
                 Payload::from(TicketSubmittedPayload {
                     ticket: ticket.clone(),
                     summary: summary.clone(),
+                    evidence: Some(evidence.clone()),
                 }),
             ));
             for artifact in &evidence {
@@ -1135,7 +1136,7 @@ impl Store {
                     &ticket,
                     EvidenceKind::Review,
                     artifact,
-                    "submission evidence".to_string(),
+                    crate::review::SUBMISSION_EVIDENCE_SUMMARY.to_string(),
                     actor.clone(),
                 ));
             }

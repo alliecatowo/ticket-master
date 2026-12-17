@@ -881,7 +881,7 @@ async fn get_ticket_review(
         .tickets
         .get(&id)
         .ok_or_else(|| TmError::not_found("ticket", &id))?;
-    let submission = tm_core::review::Submission::latest(&events, &id)?;
+    let submission = tm_core::review::Submission::latest(&events, &id);
     Ok(Json(json!({ "ticket": ticket, "submission": submission })))
 }
 
@@ -1952,15 +1952,8 @@ mod tests {
             .expect("create");
         let id = TicketId::new(created["ticket"]["id"].as_str().unwrap()).expect("ticket id");
         state.store.activate(&id, actor()).expect("activate");
-        let submit = |summary: &str| {
-            state
-                .store
-                .acquire_lease(&id, actor(), Authority::none(), vec![], 60, actor())
-                .expect("lease");
-            state
-                .store
-                .transition(&id, Trigger::WorkStarted, actor())
-                .expect("start work");
+        let operator = ParticipantId::new(crate::auth::OPERATOR_PARTICIPANT).expect("operator ID");
+        let store_report = |summary: &str| {
             let events = state
                 .store
                 .store_artifact(
@@ -1972,15 +1965,31 @@ mod tests {
                     actor(),
                 )
                 .expect("store evidence");
-            let artifact = events[0]
+            events[0]
                 .payload
                 .as_artifact_created()
                 .expect("stored")
                 .artifact
-                .clone();
+                .clone()
+        };
+        let submit = |summary: &str| {
             state
                 .store
-                .submit(&id, summary.to_owned(), vec![artifact.clone()], actor())
+                .acquire_lease(&id, actor(), Authority::none(), vec![], 60, actor())
+                .expect("lease");
+            state
+                .store
+                .transition(&id, Trigger::WorkStarted, actor())
+                .expect("start work");
+            let artifact = store_report(summary);
+            state
+                .store
+                .submit(
+                    &id,
+                    summary.to_owned(),
+                    vec![artifact.clone()],
+                    operator.clone(),
+                )
                 .expect("submit");
             artifact
         };
@@ -2021,7 +2030,23 @@ mod tests {
         decide(json!({"reject": {"reason": "revise", "actor": "human:owner", "expected_submission_seq": seq_a}}))
             .send().await.unwrap().error_for_status().expect("reject reviewed A");
 
+        let separate_report = store_report("an independent review artifact");
         let artifact_b = submit("revised candidate");
+        client
+            .post(format!("http://{addr}/tickets/{id}/evidence"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "actor": operator,
+                "artifact": separate_report,
+                "kind": "review",
+                "summary": "submission evidence",
+            }))
+            .send()
+            .await
+            .expect("attach report immediately after the submission")
+            .error_for_status()
+            .expect("attach report");
+
         let before = state
             .store
             .event_count_for(&id.clone().into())

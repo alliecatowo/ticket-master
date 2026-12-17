@@ -162,31 +162,32 @@ fn resubmission_keeps_current_evidence_separate_from_the_previous_attempt() {
         first["submission_evidence"]
     );
 
-    submit("revised submission");
     let check_events = store
         .store_artifact(
-            ArtifactKind::CommandOutput,
+            ArtifactKind::Report,
             "text/plain".into(),
-            b"late check from the prior attempt".to_vec(),
-            serde_json::json!({ "passed": true }),
+            b"an independent review artifact".to_vec(),
+            serde_json::json!({}),
             Some(ticket.clone()),
             actor.clone(),
         )
-        .expect("store check output");
+        .expect("pre-store separate report");
     let check = &check_events[0]
         .payload
         .as_artifact_created()
         .expect("artifact creation")
         .artifact;
+
+    submit("revised submission");
     store
         .attach_evidence(
             &ticket,
-            EvidenceKind::CommandOutput,
+            EvidenceKind::Review,
             check,
-            "late check passed".into(),
+            "submission evidence".into(),
             actor,
         )
-        .expect("link late post-submission check");
+        .expect("attach matching report immediately after the submission");
 
     let second = show(root, home, id);
     assert_eq!(second["submission"], "revised submission");

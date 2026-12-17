@@ -1,12 +1,14 @@
 //! Review data correlated to one submission in the ordered ticket history.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tm_events::Event;
-use tm_types::{ArtifactId, TicketId};
+use tm_types::TicketId;
 
 use crate::{Evidence, EvidenceKind};
+
+pub(crate) const SUBMISSION_EVIDENCE_SUMMARY: &str = "submission evidence";
 
 /// The latest reviewable or decided submission from a contiguous event prefix.
 #[derive(Debug, Serialize)]
@@ -19,61 +21,87 @@ pub struct Submission {
     pub evidence: Vec<Evidence>,
 }
 
-#[derive(Deserialize)]
-struct EvidenceLink {
-    kind: EvidenceKind,
-    artifact: ArtifactId,
-    summary: String,
+impl Submission {
+    /// Find the latest submission in an ascending event prefix. Only the submission event's
+    /// explicit artifact list identifies what was submitted. Older events still give the summary,
+    /// and their attachments remain in the ticket-wide evidence history.
+    pub fn latest(events: &[Event], ticket: &TicketId) -> Option<Self> {
+        let (event, submitted) = events.iter().rev().find_map(|event| {
+            event
+                .payload
+                .as_ticket_submitted()
+                .filter(|submission| &submission.ticket == ticket)
+                .map(|submission| (event, submission))
+        })?;
+        let evidence = submitted
+            .evidence
+            .iter()
+            .flatten()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|artifact| Evidence {
+                ticket: ticket.clone(),
+                kind: EvidenceKind::Review,
+                artifact: artifact.clone(),
+                produced_by: event.actor.clone(),
+                ts: event.ts,
+                summary: SUBMISSION_EVIDENCE_SUMMARY.to_string(),
+            })
+            .collect();
+        Some(Self {
+            seq: event.seq,
+            summary: submitted.summary.clone(),
+            evidence,
+        })
+    }
 }
 
-impl Submission {
-    /// Find the latest submission in an ascending event prefix. Store::submit appends its
-    /// review links directly after the submission within the same transaction. Later links do
-    /// not record a submission identity, so leave those in the ticket-wide evidence history.
-    pub fn latest(events: &[Event], ticket: &TicketId) -> tm_types::Result<Option<Self>> {
-        let Some((index, submitted)) =
-            events.iter().enumerate().rev().find_map(|(index, event)| {
-                event
-                    .payload
-                    .as_ticket_submitted()
-                    .filter(|submission| &submission.ticket == ticket)
-                    .map(|submission| (index, submission))
-            })
-        else {
-            return Ok(None);
-        };
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tm_events::{EventDraft, EventKind, EventLog, Payload};
+    use tm_types::ParticipantId;
 
-        let submitted_event = &events[index];
-        let mut evidence = BTreeMap::new();
-        for event in &events[index + 1..] {
-            let Some(link) = event
-                .payload
-                .as_ticket_updated()
-                .filter(|update| &update.ticket == ticket && event.actor == submitted_event.actor)
-                .and_then(|update| update.fields.get("evidence_attached"))
-            else {
-                break;
-            };
-            let link: EvidenceLink = serde_json::from_value(link.clone())?;
-            if link.kind != EvidenceKind::Review || link.summary != "submission evidence" {
-                break;
-            }
-            evidence.insert(
-                link.artifact.clone(),
-                Evidence {
-                    ticket: ticket.clone(),
-                    kind: link.kind,
-                    artifact: link.artifact,
-                    produced_by: event.actor.clone(),
-                    ts: event.ts,
-                    summary: link.summary,
-                },
-            );
-        }
-        Ok(Some(Self {
-            seq: submitted_event.seq,
-            summary: submitted.summary.clone(),
-            evidence: evidence.into_values().collect(),
-        }))
+    use super::*;
+
+    #[test]
+    fn legacy_submission_round_trips_without_claiming_ambiguous_evidence() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let log = EventLog::open(&dir.path().join("project.db")).expect("event log");
+        let ticket = TicketId::new("T-1").expect("ticket ID");
+        let actor = ParticipantId::system();
+        let old_json = json!({"ticket": ticket, "summary": "historical summary"});
+        let payload = Payload::from_json(EventKind::TicketSubmitted, old_json.clone())
+            .expect("decode legacy payload");
+        assert_eq!(payload.to_json().expect("encode legacy payload"), old_json);
+
+        let submitted = log
+            .append(EventDraft::new(
+                actor.clone(),
+                ticket.clone().into(),
+                payload,
+            ))
+            .expect("append historical submission");
+        let linked = Payload::from_json(
+            EventKind::TicketUpdated,
+            json!({
+                "ticket": ticket,
+                "fields": {"evidence_attached": {
+                    "kind": "review",
+                    "artifact": "ART-000000000001",
+                    "summary": SUBMISSION_EVIDENCE_SUMMARY,
+                }},
+            }),
+        )
+        .expect("legacy evidence link");
+        log.append(EventDraft::new(actor, ticket.clone().into(), linked))
+            .expect("append an indistinguishable adjacent link");
+
+        let events = log.read_from(1, 2).expect("read historical events");
+        let review = Submission::latest(&events, &ticket).expect("historical summary");
+        assert_eq!(review.seq, submitted.seq);
+        assert_eq!(review.summary, "historical summary");
+        assert!(review.evidence.is_empty());
+        assert!(log.verify_chain().expect("event chain").is_valid());
     }
 }
