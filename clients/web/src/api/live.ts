@@ -19,7 +19,9 @@ export interface LiveProjectOptions {
   backoffMs?: number[];
   /** How long to coalesce store changes before notifying (the initial replay is many events). */
   flushMs?: number;
-  /** Injectable clock for `retryAt`. */
+  /** A stream open at least this long (ms) before dropping counts as healthy and resets the backoff. */
+  healthyAfterMs?: number;
+  /** Injectable clock for `retryAt` and stream-open duration. */
   now?: () => number;
 }
 
@@ -38,6 +40,7 @@ export class LiveProject {
   readonly store: ProjectStore;
   private readonly backoff: number[];
   private readonly flushMs: number;
+  private readonly healthyAfterMs: number;
   private readonly now: () => number;
   /** Ends the current backoff wait early, when there is one. */
   private wake: (() => void) | null = null;
@@ -50,6 +53,7 @@ export class LiveProject {
     this.store = store;
     this.backoff = options.backoffMs?.length ? options.backoffMs : DEFAULT_BACKOFF;
     this.flushMs = options.flushMs ?? 50;
+    this.healthyAfterMs = options.healthyAfterMs ?? 10_000;
     this.now = options.now ?? Date.now;
   }
 
@@ -87,11 +91,13 @@ export class LiveProject {
     const run = async () => {
       let attempt = 0;
       while (!signal.aborted) {
+        let openedAt: number | null = null;
         try {
           const snapshot = await this.client.getState();
           if (signal.aborted) return;
           this.store.seed(snapshot);
-          attempt = 0;
+          // A readable snapshot alone is not a healthy connection: `attempt` resets only once the
+          // stream actually delivers an event, so a failing /events keeps backing off.
           emit({
             status: "live",
             error: null,
@@ -99,7 +105,9 @@ export class LiveProject {
             loaded: true,
             store: this.store.snapshot(),
           });
+          openedAt = this.now();
           for await (const event of this.client.streamEvents(this.store.cursor(), signal)) {
+            attempt = 0;
             if (this.store.apply(event)) flushSoon();
           }
           if (signal.aborted) return;
@@ -107,6 +115,8 @@ export class LiveProject {
           throw new Error("The event stream closed.");
         } catch (err) {
           if (signal.aborted) return;
+          // A quiet stream (no events, keepalives aren't surfaced) that stayed open long enough was healthy.
+          if (openedAt !== null && this.now() - openedAt >= this.healthyAfterMs) attempt = 0;
           const delay = this.backoff[Math.min(attempt, this.backoff.length - 1)];
           attempt += 1;
           emit({
