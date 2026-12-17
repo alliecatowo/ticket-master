@@ -271,11 +271,113 @@ fn tool_envelope(event: &str, tool: &str, input: &Value, ctx: &CallContext<'_>) 
     })
 }
 
+/// Send `SIGKILL` to the owned Unix process group (`pgid == pid`).
+///
+/// Must be called strictly before reaping the direct child so the OS cannot recycle `pid`/`pgid`
+/// first. Refuses `pid <= 1` and passes `--` before `-{pid}` so `kill` can never interpret `-PID`
+/// as an option flag.
+#[cfg(unix)]
+fn kill_owned_process_group(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    let pgid = format!("-{pid}");
+    let run_kill = |program: &str| {
+        std::process::Command::new(program)
+            .args(["-s", "KILL", "--", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+    match run_kill("kill") {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = run_kill("/bin/kill");
+        }
+        Err(_) => {}
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_owned_process_group(_pid: u32) {}
+
+/// RAII guard for a hook child spawned in its own Unix process group (`pgid == pid`).
+///
+/// Signals the owned process group strictly before reaping in both explicit [`Self::kill`] and
+/// [`Drop`] so timed-out, failed, or cancelled hooks cannot leak background grandchildren.
+struct OwnedProcessGroupChild {
+    child: tokio::process::Child,
+    reaped: bool,
+}
+
+impl OwnedProcessGroupChild {
+    fn new(child: tokio::process::Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
+        self.reaped = true;
+        Ok(status)
+    }
+
+    async fn kill(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if let Some(pid) = self.child.id() {
+            kill_owned_process_group(pid);
+        }
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        self.reaped = true;
+    }
+}
+
+impl Drop for OwnedProcessGroupChild {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if let Some(pid) = self.child.id() {
+            kill_owned_process_group(pid);
+        }
+        let _ = self.child.start_kill();
+        let _ = self.child.try_wait();
+    }
+}
+
 /// Spawn one hook process, write `envelope` to its stdin as JSON, and interpret its outcome.
 /// Never returns an `Err`-shaped failure to its caller: every execution problem (spawn failure,
 /// non-zero exit, timeout) becomes [`HookDecision::Deny`] (see this module's doc comment on
 /// fail-closed behavior); a clean exit with empty or non-JSON stdout is [`HookDecision::Allow`].
 async fn run_hook_entry(entry: &HookEntry, envelope: &Value) -> HookDecision {
+    run_hook_entry_with_timeout(entry, envelope, HOOK_TIMEOUT).await
+}
+
+/// [`run_hook_entry`] with an explicit timeout ceiling (separated so unit tests can exercise
+/// timeout and process-group teardown without waiting [`HOOK_TIMEOUT`]).
+async fn run_hook_entry_with_timeout(
+    entry: &HookEntry,
+    envelope: &Value,
+    timeout: Duration,
+) -> HookDecision {
     let Some(program) = entry.command.first() else {
         // An entry with an empty `command` has nothing to run; treat as no opinion rather than
         // failing every call it's matched against over a config mistake with no security
@@ -288,8 +390,11 @@ async fn run_hook_entry(entry: &HookEntry, envelope: &Value) -> HookDecision {
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
-    let mut child = match cmd.spawn() {
+    let spawned = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
             return HookDecision::Deny(format!(
@@ -298,38 +403,76 @@ async fn run_hook_entry(entry: &HookEntry, envelope: &Value) -> HookDecision {
             ));
         }
     };
+    let mut child = OwnedProcessGroupChild::new(spawned);
 
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        let payload = serde_json::to_vec(envelope).unwrap_or_default();
-        // A hook that closes stdin early (never reads it) is not this call's problem to
-        // diagnose; the write failing just means the hook didn't want its input, not that the
-        // hook itself failed.
-        let _ = stdin.write_all(&payload).await;
-        drop(stdin);
-    }
+    let stdin = child.take_stdin();
+    let stdout = child.take_stdout();
+    let stderr = child.take_stderr();
+    let payload = serde_json::to_vec(envelope).unwrap_or_default();
 
-    let output = match tokio::time::timeout(HOOK_TIMEOUT, child.wait_with_output()).await {
+    let wait_result = {
+        let io_and_wait = async {
+            let write_stdin = async move {
+                if let Some(mut stdin) = stdin {
+                    use tokio::io::AsyncWriteExt;
+                    // A hook that closes stdin early (never reads it) is not this call's problem to
+                    // diagnose; the write failing just means the hook didn't want its input, not
+                    // that the hook itself failed.
+                    let _ = stdin.write_all(&payload).await;
+                    drop(stdin);
+                }
+            };
+            let read_stdout = async move {
+                let mut buf = Vec::new();
+                if let Some(mut stdout) = stdout {
+                    use tokio::io::AsyncReadExt;
+                    stdout.read_to_end(&mut buf).await?;
+                }
+                Ok::<Vec<u8>, std::io::Error>(buf)
+            };
+            let read_stderr = async move {
+                let mut buf = Vec::new();
+                if let Some(mut stderr) = stderr {
+                    use tokio::io::AsyncReadExt;
+                    stderr.read_to_end(&mut buf).await?;
+                }
+                Ok::<Vec<u8>, std::io::Error>(buf)
+            };
+
+            let ((), stdout_res, stderr_res) = tokio::join!(write_stdin, read_stdout, read_stderr);
+            let stdout_bytes = stdout_res?;
+            let stderr_bytes = stderr_res?;
+            let status = child.wait().await?;
+            Ok::<(std::process::ExitStatus, Vec<u8>, Vec<u8>), std::io::Error>((
+                status,
+                stdout_bytes,
+                stderr_bytes,
+            ))
+        };
+        tokio::time::timeout(timeout, io_and_wait).await
+    };
+
+    let (status, stdout_bytes, stderr_bytes) = match wait_result {
         Ok(Ok(output)) => output,
         Ok(Err(e)) => {
+            child.kill().await;
             return HookDecision::Deny(format!("hook `{}` failed: {e}", entry.command.join(" ")));
         }
         Err(_) => {
+            child.kill().await;
             return HookDecision::Deny(format!(
-                "hook `{}` timed out after {:?}",
+                "hook `{}` timed out after {timeout:?}",
                 entry.command.join(" "),
-                HOOK_TIMEOUT
             ));
         }
     };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         let reason = if stderr.is_empty() {
             format!(
-                "hook `{}` exited with status {}",
+                "hook `{}` exited with status {status}",
                 entry.command.join(" "),
-                output.status
             )
         } else {
             stderr
@@ -337,7 +480,7 @@ async fn run_hook_entry(entry: &HookEntry, envelope: &Value) -> HookDecision {
         return HookDecision::Deny(reason);
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return HookDecision::Allow;
@@ -691,5 +834,114 @@ mod tests {
         assert!(err.to_string().contains("tm trust"), "{err}");
         policy.trust(&root).expect("trust");
         assert!(load_hooks_toml_with(&root, &policy).is_ok());
+    }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: u32) -> bool {
+        let pid_arg = pid.to_string();
+        let run = |program: &str| {
+            std::process::Command::new(program)
+                .args(["-0", "--", &pid_arg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        };
+        match run("kill") {
+            Ok(status) => status.success(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                run("/bin/kill").map(|s| s.success()).unwrap_or(false)
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_until_pid_dead(pid: u32, max_wait: Duration) -> bool {
+        let deadline = tm_types::clock::monotonic_deadline_after(max_wait);
+        loop {
+            if !pid_is_alive(pid) {
+                return true;
+            }
+            if tm_types::clock::monotonic_now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_timeout_denies_and_kills_direct_child_and_grandchild() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("hook-pids");
+        let entry = HookEntry {
+            matcher: None,
+            command: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                r#"sleep 60 &
+child=$!
+printf '%s %s\n' "$$" "$child" > "$1.tmp"
+mv "$1.tmp" "$1"
+wait "$child""#
+                    .to_string(),
+                "hook-timeout-test".to_string(),
+                pid_file.display().to_string(),
+            ],
+        };
+
+        let started = tm_types::clock::monotonic_now();
+        let decision = run_hook_entry_with_timeout(
+            &entry,
+            &json!({"event": "PreToolUse", "tool": "shell.run"}),
+            Duration::from_millis(300),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(decision, HookDecision::Deny(ref reason) if reason.contains("timed out")),
+            "expected timeout deny, got {decision:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "hook timeout took too long: {elapsed:?}"
+        );
+
+        let contents = std::fs::read_to_string(&pid_file)
+            .expect("hook script should record direct and grandchild PIDs before timing out");
+        let pids: Vec<u32> = contents
+            .split_whitespace()
+            .map(|tok| tok.parse::<u32>().expect("numeric pid"))
+            .collect();
+        assert_eq!(
+            pids.len(),
+            2,
+            "expected direct and grandchild pids: {contents:?}"
+        );
+        let (direct_pid, grandchild_pid) = (pids[0], pids[1]);
+        assert!(direct_pid > 1);
+        assert!(grandchild_pid > 1);
+        assert_ne!(direct_pid, grandchild_pid);
+
+        let direct_dead = wait_until_pid_dead(direct_pid, Duration::from_secs(2)).await;
+        let grandchild_dead = wait_until_pid_dead(grandchild_pid, Duration::from_secs(2)).await;
+        if !direct_dead {
+            kill_owned_process_group(direct_pid);
+        }
+        if !grandchild_dead {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-s", "KILL", "--", &grandchild_pid.to_string()])
+                .status();
+        }
+        assert!(
+            direct_dead,
+            "direct hook child {direct_pid} survived timeout"
+        );
+        assert!(
+            grandchild_dead,
+            "hook grandchild {grandchild_pid} survived timeout"
+        );
     }
 }
