@@ -895,7 +895,7 @@ wait "$child""#
         let decision = run_hook_entry_with_timeout(
             &entry,
             &json!({"event": "PreToolUse", "tool": "shell.run"}),
-            Duration::from_millis(300),
+            Duration::from_millis(500),
         )
         .await;
         let elapsed = started.elapsed();
@@ -943,5 +943,47 @@ wait "$child""#
             grandchild_dead,
             "hook grandchild {grandchild_pid} survived timeout"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn evaluate_pre_tool_use_delivers_json_envelope_on_stdin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let captured_path = dir.path().join("stdin.json");
+        let (authority, ticket, session, actor, clock, ids) = test_ctx_pieces();
+        let ctx = CallContext {
+            authority: &authority,
+            ticket: Some(&ticket),
+            session: &session,
+            actor: &actor,
+            clock: &clock,
+            ids: &ids,
+            root: dir.path(),
+        };
+        let mut config = HookConfig::default();
+        config.pre_tool_use.push(HookEntry {
+            matcher: Some("shell.run".to_string()),
+            command: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                r#"cat > "$1"; printf '{"decision":"allow"}'"#.to_string(),
+                "hook-stdin-test".to_string(),
+                captured_path.display().to_string(),
+            ],
+        });
+
+        let decision = config
+            .evaluate_pre_tool_use("shell.run", &json!({"argv": ["echo", "hi"]}), &ctx)
+            .await;
+        assert_eq!(decision, HookDecision::Allow);
+
+        let raw = std::fs::read_to_string(&captured_path)
+            .expect("hook should capture stdin JSON envelope before returning");
+        let parsed: Value = serde_json::from_str(&raw).expect("valid JSON envelope on stdin");
+        assert_eq!(parsed["event"], "PreToolUse");
+        assert_eq!(parsed["tool"], "shell.run");
+        assert_eq!(parsed["input"], json!({"argv": ["echo", "hi"]}));
+        assert_eq!(parsed["ticket"], "T-1");
+        assert_eq!(parsed["session"], "S-1");
     }
 }

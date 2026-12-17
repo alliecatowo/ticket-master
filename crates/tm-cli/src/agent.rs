@@ -2823,6 +2823,11 @@ const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 /// Polling cadence while waiting for a bounded command process and its output pipes to finish.
 const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Maximum time to wait for a pipe-reader thread to unwind after killing and reaping the child
+/// process group. Prevents a detached descendant (e.g., started via `setsid`) holding an inherited
+/// stdout/stderr descriptor from blocking timeout or error teardown indefinitely.
+const PIPE_READER_TEARDOWN_WAIT: Duration = Duration::from_millis(200);
+
 /// Send `SIGKILL` to the owned Unix process group (`pgid == pid`).
 ///
 /// Must be called strictly before reaping the direct child so the OS cannot recycle `pid`/`pgid`
@@ -2929,6 +2934,25 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
         })
 }
 
+fn join_reader_until(
+    handle: std::thread::JoinHandle<io::Result<Vec<u8>>>,
+    done: &AtomicBool,
+    deadline: std::time::Instant,
+) {
+    while !done.load(Ordering::Acquire) {
+        let now = tm_types::clock::monotonic_now();
+        if now >= deadline {
+            // Detach rather than hanging teardown forever if an external/detached process still
+            // holds the write end of stdout/stderr open.
+            drop(handle);
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(COMMAND_POLL_INTERVAL));
+    }
+    let _ = handle.join();
+}
+
 /// Runs a [`CommandSpec`]'s process via `std::process::Command` in its working directory with a
 /// bounded wall-clock timeout and process-group teardown on timeout or unwind.
 ///
@@ -3025,7 +3049,9 @@ fn execute_command_with_timeout(
         Ok(handle) => handle,
         Err(e) => {
             child.kill_and_reap();
-            let _ = stdout_thread.join();
+            let teardown_deadline =
+                tm_types::clock::monotonic_deadline_after(PIPE_READER_TEARDOWN_WAIT);
+            join_reader_until(stdout_thread, &stdout_done, teardown_deadline);
             return Err(TmError::Io(format!(
                 "failed to start stderr reader for `{program}` in {}: {e}",
                 spec.cwd
@@ -3041,8 +3067,10 @@ fn execute_command_with_timeout(
                 Ok(None) => {}
                 Err(e) => {
                     child.kill_and_reap();
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
+                    let teardown_deadline =
+                        tm_types::clock::monotonic_deadline_after(PIPE_READER_TEARDOWN_WAIT);
+                    join_reader_until(stdout_thread, &stdout_done, teardown_deadline);
+                    join_reader_until(stderr_thread, &stderr_done, teardown_deadline);
                     return Err(TmError::Io(format!(
                         "failed waiting for `{program}` in {}: {e}",
                         spec.cwd
@@ -3053,8 +3081,10 @@ fn execute_command_with_timeout(
         let now = tm_types::clock::monotonic_now();
         if now >= deadline {
             child.kill_and_reap();
-            let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
+            let teardown_deadline =
+                tm_types::clock::monotonic_deadline_after(PIPE_READER_TEARDOWN_WAIT);
+            join_reader_until(stdout_thread, &stdout_done, teardown_deadline);
+            join_reader_until(stderr_thread, &stderr_done, teardown_deadline);
             return Err(TmError::Io(format!(
                 "command timed out after {}ms: `{}` in {}",
                 timeout.as_millis(),
@@ -4264,7 +4294,7 @@ wait "$child""#
         };
 
         let started = tm_types::clock::monotonic_now();
-        let executor = ProcessCommandExecutor::with_timeout(Duration::from_millis(300));
+        let executor = ProcessCommandExecutor::with_timeout(Duration::from_millis(500));
         let err = executor
             .execute(&spec)
             .expect_err("command should time out");
@@ -4313,6 +4343,122 @@ wait "$child""#
             grandchild_dead,
             "command grandchild {grandchild_pid} survived timeout"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_executor_captures_stdout_stderr_nonzero_exit_cwd_and_allowlisted_env() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("marker.txt"), "cwd-ok").expect("write marker");
+
+        let spec = CommandSpec {
+            argv: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "cat marker.txt; echo 'err-line' >&2; exit 7".to_string(),
+            ],
+            cwd: dir.path().display().to_string(),
+            env_allowlist: Vec::new(),
+            declared_inputs: Vec::new(),
+            cacheable: false,
+            ticket: None,
+            session: None,
+        };
+        let outcome = ProcessCommandExecutor.execute(&spec).expect("execute");
+        assert_eq!(outcome.exit_code, 7);
+        assert_eq!(String::from_utf8_lossy(&outcome.stdout), "cwd-ok");
+        assert_eq!(String::from_utf8_lossy(&outcome.stderr).trim(), "err-line");
+
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set under cargo test");
+        assert!(
+            std::env::var("CARGO_PKG_NAME").is_ok(),
+            "CARGO_PKG_NAME is set under cargo test"
+        );
+        let cacheable_spec = CommandSpec {
+            argv: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "printf '%s|%s' \"${CARGO_MANIFEST_DIR:-}\" \"${CARGO_PKG_NAME:-absent}\""
+                    .to_string(),
+            ],
+            cwd: dir.path().display().to_string(),
+            env_allowlist: vec!["CARGO_MANIFEST_DIR".to_string()],
+            declared_inputs: Vec::new(),
+            cacheable: true,
+            ticket: None,
+            session: None,
+        };
+        let cacheable_outcome = ProcessCommandExecutor
+            .execute(&cacheable_spec)
+            .expect("cacheable execute");
+        assert_eq!(cacheable_outcome.exit_code, 0);
+        assert_eq!(
+            String::from_utf8_lossy(&cacheable_outcome.stdout),
+            format!("{manifest_dir}|absent")
+        );
+    }
+
+    #[test]
+    fn join_reader_until_bounds_wait_when_pipe_stays_open_and_joins_when_done() {
+        struct BlockingReader(std::sync::mpsc::Receiver<()>);
+        impl Read for BlockingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(0)
+            }
+        }
+
+        // Stuck pipe: returns once the teardown deadline elapses rather than hanging forever.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let blocked_done = Arc::new(AtomicBool::new(false));
+        let blocked_handle = spawn_pipe_reader(
+            "tm-test-blocked-pipe",
+            Some(BlockingReader(rx)),
+            Arc::clone(&blocked_done),
+        )
+        .expect("spawn blocked reader");
+        let started = tm_types::clock::monotonic_now();
+        join_reader_until(
+            blocked_handle,
+            &blocked_done,
+            tm_types::clock::monotonic_deadline_after(Duration::from_millis(50)),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "bounded teardown should not hang on an open pipe, elapsed: {elapsed:?}"
+        );
+        assert!(
+            !blocked_done.load(Ordering::Acquire),
+            "blocked reader should still be waiting until its writer closes"
+        );
+        // Unblock the test thread so no background thread lingers after the test exits.
+        drop(tx);
+        let cleanup_deadline = tm_types::clock::monotonic_deadline_after(Duration::from_secs(1));
+        while !blocked_done.load(Ordering::Acquire)
+            && tm_types::clock::monotonic_now() < cleanup_deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(blocked_done.load(Ordering::Acquire));
+
+        // Fast pipe: finishes and joins cleanly well before the teardown deadline.
+        let fast_done = Arc::new(AtomicBool::new(false));
+        let fast_handle = spawn_pipe_reader(
+            "tm-test-fast-pipe",
+            Some(io::Cursor::new(b"done".to_vec())),
+            Arc::clone(&fast_done),
+        )
+        .expect("spawn fast reader");
+        let fast_started = tm_types::clock::monotonic_now();
+        join_reader_until(
+            fast_handle,
+            &fast_done,
+            tm_types::clock::monotonic_deadline_after(Duration::from_secs(1)),
+        );
+        assert!(fast_done.load(Ordering::Acquire));
+        assert!(fast_started.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
