@@ -936,12 +936,32 @@ fn sigterm_with_workers_after_submission_exits_zero_and_preserves_state() {
         msg.event.as_deref() == Some("ticket.submitted")
             && msg.data_json()["subject"].as_str() == Some(ticket_id.as_str())
     });
-    assert!(submitted_evt.id.is_some());
+    let submitted_event_seq = submitted_evt
+        .id
+        .expect("ticket.submitted event must carry an SSE id");
+
+    // Also wait for `session.ended` so the mock worker's session finishes cleanly before
+    // snapshotting `head_before` (without hardcoding a trailing `ticket.updated`, keeping this
+    // compatible with post-submit deduplication).
+    let session_ended_evt = sse.wait_for_event(EVENT_TIMEOUT, |msg| {
+        msg.event.as_deref() == Some("session.ended")
+    });
+    let session_ended_seq = session_ended_evt
+        .id
+        .expect("session.ended event must carry an SSE id");
+    assert!(
+        session_ended_seq > submitted_event_seq,
+        "expected session.ended (seq={session_ended_seq}) after ticket.submitted (seq={submitted_event_seq})"
+    );
 
     let (review_status, review_before) =
         server.http_json("GET", &format!("/tickets/{ticket_id}/review"), None);
     assert_eq!(review_status, 200);
     assert_eq!(review_before["ticket"]["state"], "submitted");
+    assert_eq!(
+        review_before["submission"]["seq"].as_u64(),
+        Some(submitted_event_seq)
+    );
     let summary_before = review_before["submission"]["summary"]
         .as_str()
         .expect("submission summary")
@@ -962,6 +982,10 @@ fn sigterm_with_workers_after_submission_exits_zero_and_preserves_state() {
     let (state_status, state_before) = server.http_json("GET", "/state", None);
     assert_eq!(state_status, 200);
     let head_before = state_before["head"].as_u64().expect("head before shutdown");
+    assert!(
+        head_before >= session_ended_seq && head_before >= submitted_event_seq,
+        "head before shutdown ({head_before}) must be >= session.ended ({session_ended_seq}) and ticket.submitted ({submitted_event_seq})"
+    );
 
     // Send SIGTERM while SSE is still open.
     let signal_started = Instant::now();
@@ -981,16 +1005,24 @@ fn sigterm_with_workers_after_submission_exits_zero_and_preserves_state() {
         total_elapsed < SHUTDOWN_BOUND && wait_elapsed < SHUTDOWN_BOUND,
         "shutdown exceeded bound: total={total_elapsed:?}, sse_eof={sse_eof_elapsed:?}"
     );
+    assert!(
+        stdout.contains("Received SIGTERM; shutting down"),
+        "missing shutdown banner on stdout: {stdout:?}"
+    );
     eprintln!(
         "[SIGTERM workers-after-submission] sse_eof={sse_eof_elapsed:?} total_exit={total_elapsed:?}"
     );
 
-    // Restart and confirm `submitted` state, submission evidence, and event head are intact.
+    // Restart and confirm `submitted` state, submission evidence, and monotonic durable event head.
     let mut restarted = RunningServer::spawn(root, tm_home.path(), true, false);
     let (restart_review_status, review_after) =
         restarted.http_json("GET", &format!("/tickets/{ticket_id}/review"), None);
     assert_eq!(restart_review_status, 200);
     assert_eq!(review_after["ticket"]["state"], "submitted");
+    assert_eq!(
+        review_after["submission"]["seq"].as_u64(),
+        Some(submitted_event_seq)
+    );
     assert_eq!(
         review_after["submission"]["summary"].as_str(),
         Some(summary_before.as_str())
@@ -1001,7 +1033,11 @@ fn sigterm_with_workers_after_submission_exits_zero_and_preserves_state() {
     );
     let (restart_state_status, state_after) = restarted.http_json("GET", "/state", None);
     assert_eq!(restart_state_status, 200);
-    assert_eq!(state_after["head"].as_u64(), Some(head_before));
+    let head_after = state_after["head"].as_u64().expect("head after restart");
+    assert!(
+        head_after >= head_before,
+        "durable event head regressed across restart: before={head_before}, after={head_after}, state={state_after}"
+    );
     restarted.shutdown_and_assert_clean("TERM");
 
     assert_doctor_ok(root, tm_home.path());
@@ -1022,18 +1058,27 @@ fn sigterm_with_blocked_worker_and_open_sse_exits_zero_within_bound() {
     let mut sse = server.open_sse("/events?from=0");
     let ticket_id = create_and_activate_ticket(&server, "blocked worker shutdown test");
 
-    // Wait until the worker genuinely leases / begins running the ticket (and then blocks inside
+    // Wait until the worker genuinely leases the ticket and `AgentLoop::run` emits
+    // `session.started` (which happens right before `ScriptedMockProvider::complete` blocks under
     // `TM_TEST_MOCK_PROVIDER_BLOCK=1`).
-    let in_flight_evt = sse.wait_for_event(EVENT_TIMEOUT, |msg| {
-        let data = msg.data_json();
-        if data["subject"].as_str() != Some(ticket_id.as_str()) {
-            return false;
-        }
-        matches!(msg.event.as_deref(), Some("ticket.leased"))
-            || (msg.event.as_deref() == Some("ticket.state_changed")
-                && matches!(data["payload"]["to"].as_str(), Some("leased" | "running")))
+    let leased_evt = sse.wait_for_event(EVENT_TIMEOUT, |msg| {
+        msg.event.as_deref() == Some("ticket.leased")
+            && msg.data_json()["subject"].as_str() == Some(ticket_id.as_str())
     });
-    assert!(in_flight_evt.id.is_some());
+    let leased_seq = leased_evt
+        .id
+        .expect("ticket.leased event must carry an SSE id");
+
+    let session_started_evt = sse.wait_for_event(EVENT_TIMEOUT, |msg| {
+        msg.event.as_deref() == Some("session.started")
+    });
+    let session_started_seq = session_started_evt
+        .id
+        .expect("session.started event must carry an SSE id");
+    assert!(
+        session_started_seq > leased_seq,
+        "expected session.started (seq={session_started_seq}) after ticket.leased (seq={leased_seq})"
+    );
 
     let (ticket_status, ticket_before) =
         server.http_json("GET", &format!("/tickets/{ticket_id}"), None);
@@ -1061,6 +1106,10 @@ fn sigterm_with_blocked_worker_and_open_sse_exits_zero_within_bound() {
         total_elapsed < SHUTDOWN_BOUND && wait_elapsed < SHUTDOWN_BOUND,
         "shutdown with blocked worker exceeded bound: total={total_elapsed:?}, sse_eof={sse_eof_elapsed:?}"
     );
+    assert!(
+        stdout.contains("Received SIGTERM; shutting down"),
+        "missing shutdown banner on stdout: {stdout:?}"
+    );
     eprintln!("[SIGTERM blocked-worker] sse_eof={sse_eof_elapsed:?} total_exit={total_elapsed:?}");
 
     // Restart server (`--no-workers`) and confirm durable SQLite state reads cleanly.
@@ -1076,7 +1125,7 @@ fn sigterm_with_blocked_worker_and_open_sse_exits_zero_within_bound() {
     let (restart_state_status, state_after) = restarted.http_json("GET", "/state", None);
     assert_eq!(restart_state_status, 200);
     assert!(
-        state_after["head"].as_u64().unwrap_or(0) >= in_flight_evt.id.unwrap_or(1),
+        state_after["head"].as_u64().unwrap_or(0) >= session_started_seq,
         "durable event head regressed: {state_after}"
     );
     restarted.shutdown_and_assert_clean("TERM");
