@@ -567,6 +567,17 @@ fn send_signal_to_self(signal: i32) -> io::Result<()> {
     Ok(())
 }
 
+/// A rejected stop leaves the process running with the shell's terminal modes.
+/// No SIGCONT will arrive, so request the same re-entry the event loop uses on resume.
+#[cfg(unix)]
+fn request_stop(resume: &Notify, stop: impl FnOnce() -> io::Result<()>) {
+    if let Err(err) = stop() {
+        // A closed stderr must not prevent recovery.
+        let _ = writeln!(io::stderr(), "tm: couldn't suspend (Ctrl+Z): {err}");
+        resume.notify_one();
+    }
+}
+
 /// Install handlers for `SIGTERM`, `SIGHUP`, `SIGTSTP`, and `SIGCONT`, notifying `shutdown` when
 /// a termination signal (`SIGTERM`/`SIGHUP`) requests the event loop stop, and `resume` when the
 /// event loop must re-enter the terminal after a suspend.
@@ -611,9 +622,7 @@ pub async fn install_signal_handlers(
                 // rather than a re-raised SIGTSTP. The kernel always raises a real SIGCONT on
                 // resume, which the `sigcont` branch below picks up to redraw; there is
                 // deliberately no redraw/setup logic here to avoid doing it twice.
-                if let Err(err) = send_signal_to_self(SIGSTOP) {
-                    eprintln!("tm: couldn't suspend (Ctrl+Z): {err}");
-                }
+                request_stop(&resume, || send_signal_to_self(SIGSTOP));
             }
             _ = sigcont.recv() => {
                 // Same `notify_one` reasoning as `shutdown` above: `resume`'s listener is also
@@ -750,6 +759,41 @@ mod tests {
         timeout(StdDuration::from_secs(5), resume.notified())
             .await
             .expect("a real SIGCONT must wake `resume.notified()` within the timeout");
+    }
+
+    /// Simulated failure (injected, not a real kernel refusal): when the stop cannot be
+    /// delivered, nothing will ever send `SIGCONT`, so the handler must itself ask the event loop
+    /// to re-enter the terminal. `timeout(ZERO, ..)` polls the stored permit once, so there is no
+    /// waiting and no sleep.
+    #[tokio::test]
+    async fn failed_stop_requests_terminal_reentry() {
+        let resume = Notify::new();
+        let mut calls = 0;
+        request_stop(&resume, || {
+            calls += 1;
+            Err(io::Error::other("injected: kill is unavailable"))
+        });
+        assert_eq!(calls, 1, "the stop is attempted exactly once");
+        timeout(StdDuration::ZERO, resume.notified())
+            .await
+            .expect("a failed stop must request re-entry, since no SIGCONT will follow");
+    }
+
+    /// A stop that is delivered must not also request a redraw: the kernel's real `SIGCONT`
+    /// does that once the user resumes, and doing it here would repaint a stopped shell.
+    #[tokio::test]
+    async fn delivered_stop_leaves_re_entry_to_sigcont() {
+        let resume = Notify::new();
+        let mut calls = 0;
+        request_stop(&resume, || {
+            calls += 1;
+            Ok(())
+        });
+        assert_eq!(calls, 1, "the stop is attempted exactly once");
+        assert!(
+            timeout(StdDuration::ZERO, resume.notified()).await.is_err(),
+            "only SIGCONT may request re-entry after a delivered stop"
+        );
     }
 
     /// The env var this test binary re-execs itself with to switch a single test function from
