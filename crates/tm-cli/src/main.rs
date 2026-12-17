@@ -17,6 +17,7 @@ use tm_cli::{
 
 #[cfg(feature = "otel")]
 mod otel;
+mod terminal_log;
 
 /// Parse argv, dispatch, and translate the outcome into a process exit code.
 ///
@@ -126,6 +127,7 @@ fn wrap_attach_io_error(
 /// Install the process-wide tracing subscriber.
 ///
 /// Routes logs to stderr so stdout stays clean for piped/JSON output and respects `RUST_LOG`.
+/// During fullscreen sessions terminal-bound logs wait for the shell. Redirected logs stay live.
 /// When compiled with the `otel` feature and `TM_OTEL_ENDPOINT` is set, also adds an OTLP-over-
 /// HTTP export layer alongside the stderr one (see `otel::install`, including that module's doc
 /// comment on what actually reaches a collector today) -- otherwise (feature off, or the feature
@@ -148,7 +150,7 @@ fn install_tracing() -> TracingGuard {
     }
 
     let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+        .with_writer(|| terminal_log::Writer)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
     TracingGuard::default()
@@ -198,6 +200,7 @@ async fn dispatch(cli: Cli, renderer: &Renderer) -> tm_types::Result<()> {
             }
 
             if tui::should_launch(&cli.global) {
+                let _logs = terminal_log::defer();
                 tui::run(project, resumed, cli.prompt_text).await
             } else if let Some(prompt) = cli.prompt_text {
                 let mut session =
@@ -259,6 +262,7 @@ async fn dispatch(cli: Cli, renderer: &Renderer) -> tm_types::Result<()> {
             // non-tty) only lists, and never creates a project just to say there are no tickets.
             if !cli.global.json && tui::should_launch(&cli.global) {
                 let opened = project::open_bare(cli.global.project.as_deref(), renderer)?;
+                let _logs = terminal_log::defer();
                 return tui::run_tickets(Arc::new(opened)).await;
             }
             let opened = match project::open_for_command(cli.global.project.as_deref()) {
