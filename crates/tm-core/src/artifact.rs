@@ -85,7 +85,7 @@ pub enum EvidenceKind {
 }
 
 /// Links a ticket to the artifact that proves something about it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Evidence {
     /// The ticket this evidence is about.
     pub ticket: TicketId,

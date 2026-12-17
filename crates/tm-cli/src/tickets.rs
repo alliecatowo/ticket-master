@@ -574,18 +574,41 @@ pub fn ticket_show(
         .ok_or_else(|| TmError::not_found("ticket", &ticket_id))?;
     let events = crate::stats::read_all_events(project)?;
     let usage = crate::stats::ticket_usage(&events, &ticket_id);
+    let submission = events
+        .iter()
+        .rev()
+        .filter_map(|event| event.payload.as_ticket_submitted())
+        .find(|submission| submission.ticket == ticket_id)
+        .map(|submission| submission.summary.as_str());
+    let evidence: Vec<_> = view
+        .evidence
+        .iter()
+        .filter(|item| item.ticket == ticket_id)
+        .collect();
 
     if renderer.is_json() {
         let mut json = serde_json::to_value(ticket).map_err(TmError::from)?;
-        json.as_object_mut()
-            .expect("ticket serializes as an object")
-            .insert(
-                "usage".to_string(),
-                serde_json::to_value(usage).map_err(TmError::from)?,
-            );
+        let fields = json
+            .as_object_mut()
+            .expect("ticket serializes as an object");
+        fields.insert("usage".to_string(), serde_json::to_value(usage)?);
+        fields.insert("submission".to_string(), serde_json::to_value(submission)?);
+        fields.insert("evidence".to_string(), serde_json::to_value(evidence)?);
         renderer.emit(&json, "")?;
     } else {
-        renderer.emit(ticket, &format_ticket_text(ticket, usage))?;
+        let mut text = format_ticket_text(ticket, usage);
+        if let Some(summary) = submission {
+            text.push_str("\nLatest submission\n");
+            text.push_str(&tm_types::sanitize::sanitize(summary));
+            text.push('\n');
+        }
+        if !evidence.is_empty() {
+            text.push_str("\nEvidence attached to this ticket\n");
+            for item in evidence {
+                text.push_str(&format!("  {}\n", overview::evidence_line(item)));
+            }
+        }
+        renderer.emit(ticket, &text)?;
     }
 
     Ok(())
