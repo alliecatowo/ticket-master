@@ -5511,6 +5511,160 @@ mod tests {
     }
 
     #[test]
+    fn attach_executor_evidence_if_missing_preserves_existing_and_infers_kind() {
+        let (_dir, store) = open_store();
+        let ticket_id = create_root_ticket(&store);
+        let worker: ParticipantId = "agent:builtin/worker".parse().unwrap();
+        store.activate(&ticket_id, actor()).expect("activate");
+        store
+            .acquire_lease(
+                &ticket_id,
+                worker.clone(),
+                Authority::none(),
+                vec![],
+                60,
+                actor(),
+            )
+            .expect("acquire lease");
+        store
+            .transition(&ticket_id, Trigger::WorkStarted, worker.clone())
+            .expect("work started");
+
+        let store_art = |kind: ArtifactKind, body: &[u8]| {
+            let events = store
+                .store_artifact(
+                    kind,
+                    "text/plain".into(),
+                    body.to_vec(),
+                    serde_json::json!({}),
+                    Some(ticket_id.clone()),
+                    worker.clone(),
+                )
+                .expect("store_artifact");
+            ArtifactId::new(events[0].subject.as_str()).expect("artifact id")
+        };
+
+        let existing_report = store_art(ArtifactKind::Report, b"submitted report");
+        let patch_artifact = store_art(ArtifactKind::Patch, b"diff --git a/x b/x\n");
+        let extra_report = store_art(ArtifactKind::Report, b"extra report");
+
+        store
+            .submit(
+                &ticket_id,
+                "done".to_string(),
+                vec![existing_report.clone()],
+                worker.clone(),
+            )
+            .expect("submit");
+        let events_before = store
+            .events_for_subject(&ticket_id.clone().into())
+            .expect("ticket events before")
+            .len();
+
+        // Preserves an existing (ticket, artifact) row with zero new events appended.
+        let noop = store
+            .attach_executor_evidence_if_missing(
+                &ticket_id,
+                &existing_report,
+                "executor summary".into(),
+                worker.clone(),
+            )
+            .expect("noop attach_executor_evidence_if_missing");
+        assert!(noop.is_empty(), "existing link must append zero events");
+        assert_eq!(
+            store
+                .events_for_subject(&ticket_id.clone().into())
+                .expect("ticket events after noop")
+                .len(),
+            events_before
+        );
+
+        // Attaches unlinked Patch as Diff and unlinked non-Patch (Report) as Review.
+        let patch_events = store
+            .attach_executor_evidence_if_missing(
+                &ticket_id,
+                &patch_artifact,
+                "patch summary".into(),
+                worker.clone(),
+            )
+            .expect("attach patch");
+        assert_eq!(patch_events.len(), 1);
+
+        let report_events = store
+            .attach_executor_evidence_if_missing(
+                &ticket_id,
+                &extra_report,
+                "report summary".into(),
+                worker.clone(),
+            )
+            .expect("attach report");
+        assert_eq!(report_events.len(), 1);
+
+        let view = store.view().expect("view");
+        let find_evidence = |artifact: &ArtifactId| {
+            view.evidence
+                .iter()
+                .find(|item| item.ticket == ticket_id && item.artifact == *artifact)
+                .expect("evidence row")
+        };
+        let preserved = find_evidence(&existing_report);
+        assert_eq!(preserved.kind, EvidenceKind::Review);
+        assert_eq!(preserved.summary, "submission evidence");
+
+        let attached_patch = find_evidence(&patch_artifact);
+        assert_eq!(attached_patch.kind, EvidenceKind::Diff);
+        assert_eq!(attached_patch.summary, "patch summary");
+
+        let attached_report = find_evidence(&extra_report);
+        assert_eq!(attached_report.kind, EvidenceKind::Review);
+        assert_eq!(attached_report.summary, "report summary");
+
+        // Rejects unknown ticket or unknown artifact with TmError::NotFound.
+        let bogus_ticket = TicketId::new("T-999").unwrap();
+        let err = store
+            .attach_executor_evidence_if_missing(
+                &bogus_ticket,
+                &existing_report,
+                "n/a".into(),
+                actor(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, TmError::NotFound { kind: "ticket", .. }));
+
+        let bogus_artifact = ArtifactId::new("ART-000000000000").unwrap();
+        let err = store
+            .attach_executor_evidence_if_missing(&ticket_id, &bogus_artifact, "n/a".into(), actor())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            TmError::NotFound {
+                kind: "artifact",
+                ..
+            }
+        ));
+
+        // Explicit Store::attach_evidence still appends and uses the caller's explicit kind.
+        let explicit = store
+            .attach_evidence(
+                &ticket_id,
+                EvidenceKind::Diff,
+                &existing_report,
+                "explicit override".into(),
+                actor(),
+            )
+            .expect("explicit attach_evidence");
+        assert_eq!(explicit.len(), 1);
+        let view_after = store.view().expect("view after explicit attach");
+        let updated = view_after
+            .evidence
+            .iter()
+            .find(|item| item.ticket == ticket_id && item.artifact == existing_report)
+            .expect("updated evidence row");
+        assert_eq!(updated.kind, EvidenceKind::Diff);
+        assert_eq!(updated.summary, "explicit override");
+    }
+
+    #[test]
     fn cancel_is_gated_on_tickets_cancel_authority() {
         let (_dir, store) = open_store();
         let events = store
