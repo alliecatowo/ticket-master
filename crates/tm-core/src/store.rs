@@ -650,19 +650,57 @@ impl Store {
     where
         F: FnOnce(&ProjectView) -> tm_types::Result<Vec<EventDraft>>,
     {
-        self.run_command_with_extra(build, |_tx, _events| Ok(()))
+        self.run_command_with_extra(None, build, |_tx, _events| Ok(()))
+    }
+
+    fn run_review_command<F>(
+        &self,
+        ticket: &TicketId,
+        expected_seq: Option<u64>,
+        build: F,
+    ) -> tm_types::Result<Vec<Event>>
+    where
+        F: FnOnce(&ProjectView) -> tm_types::Result<Vec<EventDraft>>,
+    {
+        self.run_command_with_extra(expected_seq.map(|seq| (ticket, seq)), build, |_, _| Ok(()))
     }
 
     /// Like [`Store::run_command`], plus an `extra` hook run after every draft has been appended
     /// and materialized (and before the post-write invariant check), for the rare command that
     /// must write outside [`crate::materialize::apply`] (see the module-level note).
-    fn run_command_with_extra<F, G>(&self, build: F, extra: G) -> tm_types::Result<Vec<Event>>
+    fn run_command_with_extra<F, G>(
+        &self,
+        expected_submission: Option<(&TicketId, u64)>,
+        build: F,
+        extra: G,
+    ) -> tm_types::Result<Vec<Event>>
     where
         F: FnOnce(&ProjectView) -> tm_types::Result<Vec<EventDraft>>,
         G: FnOnce(&Tx<'_>, &[Event]) -> tm_types::Result<()>,
     {
         let tx = self.log.begin()?;
         let view = Self::read_view(tx.raw())?;
+        if let Some((ticket, expected_seq)) = expected_submission {
+            if !view.tickets.contains_key(ticket) {
+                return Err(TmError::not_found("ticket", ticket));
+            }
+            let latest: Option<i64> = tx
+                .raw()
+                .query_row(
+                    "SELECT MAX(seq) FROM events WHERE subject = ?1 AND kind = ?2",
+                    rusqlite::params![
+                        ticket.as_str(),
+                        tm_events::EventKind::TicketSubmitted.as_str()
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(storage_err)?;
+            if latest.and_then(|seq| u64::try_from(seq).ok()) != Some(expected_seq) {
+                return Err(TmError::conflict(format!(
+                    "{ticket} no longer has the reviewed submission; refresh the review before deciding"
+                )));
+            }
+        }
         let drafts = build(&view)?;
         let mut events = Vec::with_capacity(drafts.len());
         for draft in drafts {
@@ -1208,17 +1246,27 @@ impl Store {
         note: Option<String>,
         actor: ParticipantId,
     ) -> tm_types::Result<Vec<Event>> {
+        self.accept_submission(ticket, note, actor, None)
+    }
+
+    /// Accept only the reviewed submission when its sequence is supplied.
+    pub fn accept_submission(
+        &self,
+        ticket: &TicketId,
+        note: Option<String>,
+        actor: ParticipantId,
+        expected_submission_seq: Option<u64>,
+    ) -> tm_types::Result<Vec<Event>> {
         if !actor.is_human() {
             return Err(TmError::AuthorityDenied(format!(
                 "{actor} cannot accept a submission: only a human can certify work directly"
             )));
         }
-        let ticket = ticket.clone();
-        self.run_command(move |view| {
+        self.run_review_command(ticket, expected_submission_seq, move |view| {
             let t = view
                 .tickets
-                .get(&ticket)
-                .ok_or_else(|| TmError::not_found("ticket", &ticket))?;
+                .get(ticket)
+                .ok_or_else(|| TmError::not_found("ticket", ticket))?;
             let step = |from, trigger| {
                 machine::transition(from, trigger)
                     .map_err(|e| TmError::InvalidTransition(e.to_string()))
@@ -1230,8 +1278,8 @@ impl Store {
                     (
                         auditing,
                         vec![
-                            state_changed_draft(&ticket, t.state, verifying, actor.clone()),
-                            state_changed_draft(&ticket, verifying, auditing, actor.clone()),
+                            state_changed_draft(ticket, t.state, verifying, actor.clone()),
+                            state_changed_draft(ticket, verifying, auditing, actor.clone()),
                             EventDraft::new(
                                 actor.clone(),
                                 Id::from(ticket.clone()),
@@ -1248,7 +1296,7 @@ impl Store {
                     (
                         auditing,
                         vec![
-                            state_changed_draft(&ticket, t.state, auditing, actor.clone()),
+                            state_changed_draft(ticket, t.state, auditing, actor.clone()),
                             EventDraft::new(
                                 actor.clone(),
                                 Id::from(ticket.clone()),
@@ -1272,12 +1320,7 @@ impl Store {
             };
             let closed = step(auditing, Trigger::AuditPassed)?;
             let mut drafts = drafts;
-            drafts.push(state_changed_draft(
-                &ticket,
-                auditing,
-                closed,
-                actor.clone(),
-            ));
+            drafts.push(state_changed_draft(ticket, auditing, closed, actor.clone()));
             drafts.extend([
                 EventDraft::new(
                     actor.clone(),
@@ -1312,24 +1355,29 @@ impl Store {
         reason: String,
         actor: ParticipantId,
     ) -> tm_types::Result<Vec<Event>> {
+        self.reject_submission(ticket, reason, actor, None)
+    }
+
+    /// Send back only the reviewed submission when its sequence is supplied.
+    pub fn reject_submission(
+        &self,
+        ticket: &TicketId,
+        reason: String,
+        actor: ParticipantId,
+        expected_submission_seq: Option<u64>,
+    ) -> tm_types::Result<Vec<Event>> {
         if !actor.is_human() {
             return Err(TmError::AuthorityDenied(format!(
                 "{actor} cannot reject a submission directly: only a human can"
             )));
         }
         let reason = rejection_reason(ticket, &reason)?;
-        let id = ticket.clone();
-        let failure_reason = reason.clone();
-        let auditing_rejection = self
-            .view()?
-            .tickets
-            .get(&id)
-            .is_some_and(|t| t.state == TicketState::Auditing);
-        let mut events = self.run_command(move |view| {
+        let id = ticket;
+        self.run_review_command(id, expected_submission_seq, move |view| {
             let t = view
                 .tickets
-                .get(&id)
-                .ok_or_else(|| TmError::not_found("ticket", &id))?;
+                .get(id)
+                .ok_or_else(|| TmError::not_found("ticket", id))?;
             let step = |from, trigger| {
                 machine::transition(from, trigger)
                     .map_err(|e| TmError::InvalidTransition(e.to_string()))
@@ -1340,8 +1388,8 @@ impl Store {
                     let recovery = step(verifying, Trigger::VerificationFailed)?;
                     (
                         vec![
-                            state_changed_draft(&id, t.state, verifying, actor.clone()),
-                            state_changed_draft(&id, verifying, recovery, actor.clone()),
+                            state_changed_draft(id, t.state, verifying, actor.clone()),
+                            state_changed_draft(id, verifying, recovery, actor.clone()),
                         ],
                         false,
                     )
@@ -1349,14 +1397,14 @@ impl Store {
                 TicketState::Verifying => {
                     let recovery = step(t.state, Trigger::VerificationFailed)?;
                     (
-                        vec![state_changed_draft(&id, t.state, recovery, actor.clone())],
+                        vec![state_changed_draft(id, t.state, recovery, actor.clone())],
                         false,
                     )
                 }
                 TicketState::Auditing => {
                     let rework = step(t.state, Trigger::AuditRejectedMinor)?;
                     (
-                        vec![state_changed_draft(&id, t.state, rework, actor.clone())],
+                        vec![state_changed_draft(id, t.state, rework, actor.clone())],
                         true,
                     )
                 }
@@ -1390,17 +1438,18 @@ impl Store {
                     }),
                 )
             });
+            if !auditing_rejection {
+                drafts.extend(self.failure_drafts(
+                    view,
+                    t,
+                    TicketState::Recovery,
+                    FailureClass::VerificationFailed,
+                    reason,
+                    ParticipantId::system(),
+                )?);
+            }
             Ok(drafts)
-        })?;
-        if !auditing_rejection {
-            events.extend(self.record_failure(
-                ticket,
-                FailureClass::VerificationFailed,
-                failure_reason,
-                ParticipantId::system(),
-            )?);
-        }
-        Ok(events)
+        })
     }
 
     /// Deterministic machinery's own counterpart to [`Store::reject`]: an automatic verification
@@ -1603,117 +1652,128 @@ impl Store {
         detail: String,
         actor: ParticipantId,
     ) -> tm_types::Result<Vec<Event>> {
-        let ticket = ticket.clone();
         self.run_command(move |view| {
             let t = view
                 .tickets
-                .get(&ticket)
-                .ok_or_else(|| TmError::not_found("ticket", &ticket))?;
-            // `attempts` was incremented when the lease was acquired, so it already names the
-            // attempt that just failed. A ticket that failed without ever being leased still
-            // counts as one attempt.
-            let attempt = t.attempts.max(1);
-            let can_retry =
-                class.is_retryable() && attempt < t.retry.max_attempts && !t.budget.is_exhausted();
-            let trigger = if can_retry {
-                Trigger::RetryScheduled
-            } else {
-                Trigger::RetryExhausted
-            };
-            // The failure also joins the ticket's own history (`Ticket::failures`), which is what
-            // the next attempt's context pack shows its worker ("prior failures") and what
-            // `tm run` reports; `ticket.failed` alone only carries the reason for the log.
-            let mut failures = t.failures.clone();
-            failures.push(FailureRecord {
-                class,
-                detail: detail.clone(),
-                at: self.clock.now(),
-                attempt,
-            });
-            let mut drafts = vec![
-                EventDraft::new(
-                    actor.clone(),
-                    Id::from(ticket.clone()),
-                    Payload::from(TicketFailedPayload {
-                        ticket: ticket.clone(),
-                        reason: detail.clone(),
-                    }),
-                ),
-                EventDraft::new(
-                    actor.clone(),
-                    Id::from(ticket.clone()),
-                    Payload::from(TicketUpdatedPayload {
-                        ticket: ticket.clone(),
-                        fields: serde_json::json!({ "failures": failures }),
-                    }),
-                ),
-            ];
-            // The failed executor is finished with this attempt, so its lease ends here and the
-            // authority it held reverts. Leaving the lease live would block every later attempt
-            // on the double-lease invariant (SPEC.md §4.5, §8).
-            for lease in view.leases.values().filter(|l| l.ticket == ticket) {
-                drafts.push(EventDraft::new(
-                    actor.clone(),
-                    Id::from(ticket.clone()),
-                    Payload::from(TicketLeaseReleasedPayload {
-                        ticket: ticket.clone(),
-                        lease: lease.id.clone(),
-                    }),
-                ));
-                drafts.push(EventDraft::new(
-                    actor.clone(),
-                    Id::from(ticket.clone()),
-                    Payload::from(AuthorityRevertedPayload {
-                        subject: lease.holder.clone(),
-                        ticket: Some(ticket.clone()),
-                        to_seq: 0,
-                    }),
-                ));
-            }
-            // Failure is two transitions, not one: the ticket enters Recovery, and only from
-            // there does the retry policy decide between another attempt and escalation. A
-            // ticket already in Recovery (a failed verification, say) skips the first step.
-            let mut from = t.state;
-            if from != TicketState::Recovery {
-                let into_recovery = machine::transition(from, Trigger::Failed)
-                    .map_err(|e| TmError::InvalidTransition(e.to_string()))?;
-                drafts.push(state_changed_draft(
-                    &ticket,
-                    from,
-                    into_recovery,
-                    actor.clone(),
-                ));
-                from = into_recovery;
-            }
-            let to = machine::transition(from, trigger)
-                .map_err(|e| TmError::InvalidTransition(e.to_string()))?;
-            drafts.push(state_changed_draft(&ticket, from, to, actor.clone()));
-            if can_retry {
-                let not_before = self
-                    .clock
-                    .now()
-                    .plus_seconds(t.retry.delay_for_attempt(attempt) as i64);
-                drafts.push(EventDraft::new(
-                    actor.clone(),
-                    Id::from(ticket.clone()),
-                    Payload::from(TicketRetryScheduledPayload {
-                        ticket: ticket.clone(),
-                        attempt,
-                        not_before,
-                    }),
-                ));
-            } else {
-                drafts.push(EventDraft::new(
-                    actor.clone(),
-                    Id::from(ticket.clone()),
-                    Payload::from(TicketEscalatedPayload {
-                        ticket: ticket.clone(),
-                        reason: detail.clone(),
-                    }),
-                ));
-            }
-            Ok(drafts)
+                .get(ticket)
+                .ok_or_else(|| TmError::not_found("ticket", ticket))?;
+            self.failure_drafts(view, t, t.state, class, detail, actor)
         })
+    }
+
+    fn failure_drafts(
+        &self,
+        view: &ProjectView,
+        t: &Ticket,
+        mut from: TicketState,
+        class: FailureClass,
+        detail: String,
+        actor: ParticipantId,
+    ) -> tm_types::Result<Vec<EventDraft>> {
+        let ticket = &t.id;
+        // `attempts` was incremented when the lease was acquired, so it already names the
+        // attempt that just failed. A ticket that failed without ever being leased still
+        // counts as one attempt.
+        let attempt = t.attempts.max(1);
+        let can_retry =
+            class.is_retryable() && attempt < t.retry.max_attempts && !t.budget.is_exhausted();
+        let trigger = if can_retry {
+            Trigger::RetryScheduled
+        } else {
+            Trigger::RetryExhausted
+        };
+        // The failure also joins the ticket's own history (`Ticket::failures`), which is what
+        // the next attempt's context pack shows its worker ("prior failures") and what
+        // `tm run` reports; `ticket.failed` alone only carries the reason for the log.
+        let mut failures = t.failures.clone();
+        failures.push(FailureRecord {
+            class,
+            detail: detail.clone(),
+            at: self.clock.now(),
+            attempt,
+        });
+        let mut drafts = vec![
+            EventDraft::new(
+                actor.clone(),
+                Id::from(ticket.clone()),
+                Payload::from(TicketFailedPayload {
+                    ticket: ticket.clone(),
+                    reason: detail.clone(),
+                }),
+            ),
+            EventDraft::new(
+                actor.clone(),
+                Id::from(ticket.clone()),
+                Payload::from(TicketUpdatedPayload {
+                    ticket: ticket.clone(),
+                    fields: serde_json::json!({ "failures": failures }),
+                }),
+            ),
+        ];
+        // The failed executor is finished with this attempt, so its lease ends here and the
+        // authority it held reverts. Leaving the lease live would block every later attempt
+        // on the double-lease invariant (SPEC.md §4.5, §8).
+        for lease in view.leases.values().filter(|l| &l.ticket == ticket) {
+            drafts.push(EventDraft::new(
+                actor.clone(),
+                Id::from(ticket.clone()),
+                Payload::from(TicketLeaseReleasedPayload {
+                    ticket: ticket.clone(),
+                    lease: lease.id.clone(),
+                }),
+            ));
+            drafts.push(EventDraft::new(
+                actor.clone(),
+                Id::from(ticket.clone()),
+                Payload::from(AuthorityRevertedPayload {
+                    subject: lease.holder.clone(),
+                    ticket: Some(ticket.clone()),
+                    to_seq: 0,
+                }),
+            ));
+        }
+        // Failure is two transitions, not one: the ticket enters Recovery, and only from
+        // there does the retry policy decide between another attempt and escalation. A
+        // ticket already in Recovery (a failed verification, say) skips the first step.
+        if from != TicketState::Recovery {
+            let into_recovery = machine::transition(from, Trigger::Failed)
+                .map_err(|e| TmError::InvalidTransition(e.to_string()))?;
+            drafts.push(state_changed_draft(
+                ticket,
+                from,
+                into_recovery,
+                actor.clone(),
+            ));
+            from = into_recovery;
+        }
+        let to = machine::transition(from, trigger)
+            .map_err(|e| TmError::InvalidTransition(e.to_string()))?;
+        drafts.push(state_changed_draft(ticket, from, to, actor.clone()));
+        if can_retry {
+            let not_before = self
+                .clock
+                .now()
+                .plus_seconds(t.retry.delay_for_attempt(attempt) as i64);
+            drafts.push(EventDraft::new(
+                actor.clone(),
+                Id::from(ticket.clone()),
+                Payload::from(TicketRetryScheduledPayload {
+                    ticket: ticket.clone(),
+                    attempt,
+                    not_before,
+                }),
+            ));
+        } else {
+            drafts.push(EventDraft::new(
+                actor.clone(),
+                Id::from(ticket.clone()),
+                Payload::from(TicketEscalatedPayload {
+                    ticket: ticket.clone(),
+                    reason: detail.clone(),
+                }),
+            ));
+        }
+        Ok(drafts)
     }
 
     /// Acquire a lease on `ticket` for `holder` (`SPEC.md` §4.5). See
@@ -2163,6 +2223,7 @@ impl Store {
         let storage_text_for_sql = storage_text.clone();
 
         self.run_command_with_extra(
+            None,
             move |_view| {
                 Ok(vec![EventDraft::new(
                     actor,
@@ -2577,7 +2638,26 @@ impl Store {
     /// persisted to the event log or the `artifacts` table — see this module's top-level note.
     pub fn view(&self) -> tm_types::Result<ProjectView> {
         let conn = tm_events::schema::open_read_connection(self.log.path())?;
-        let mut view = Self::read_view(&conn)?;
+        self.read_resolved_view(&conn)
+    }
+
+    /// Read the projected state and the event prefix it includes. Both the projection and the
+    /// event head are read from the same SQLite snapshot before reading the immutable prefix.
+    pub fn view_with_events(&self) -> tm_types::Result<(ProjectView, Vec<Event>)> {
+        let conn = tm_events::schema::open_read_connection(self.log.path())?;
+        let tx = conn.unchecked_transaction().map_err(storage_err)?;
+        let view = self.read_resolved_view(&tx)?;
+        let head: i64 = tx
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
+                row.get(0)
+            })
+            .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
+        Ok((view, self.log.read_range(1, head as u64)?))
+    }
+
+    fn read_resolved_view(&self, conn: &Connection) -> tm_types::Result<ProjectView> {
+        let mut view = Self::read_view(conn)?;
         for artifact in view.artifacts.values_mut() {
             if let ArtifactStorage::OnDisk(path) = &artifact.storage {
                 if !path.exists() {
