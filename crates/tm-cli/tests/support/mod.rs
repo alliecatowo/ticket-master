@@ -103,6 +103,28 @@ impl Pty {
         })
     }
 
+    /// Resize the real PTY and its emulator while the child is suspended.
+    #[allow(dead_code)]
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let _ = self.screen();
+        self.pair
+            .master
+            .resize(PtySize {
+                cols,
+                rows,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("resize PTY");
+        self.parser.screen_mut().set_size(rows, cols);
+    }
+
+    /// Inspect transient escape sequences that do not survive in the final frame.
+    #[allow(dead_code)]
+    pub fn transcript(&self) -> String {
+        String::from_utf8_lossy(&self.output.lock().expect("PTY output")).into_owned()
+    }
+
     /// The child's rendered screen right now, as plain text lines.
     pub fn screen(&mut self) -> Vec<String> {
         if let Ok(buf) = self.output.lock() {

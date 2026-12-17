@@ -225,4 +225,143 @@ mod unix_tests {
 
         assert!(pty.local_modes_restored(), "exit must restore tty modes");
     }
+
+    fn tm_command(
+        project: &std::path::Path,
+        home: &std::path::Path,
+        path: Option<&std::ffi::OsStr>,
+    ) -> CommandBuilder {
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_tm"));
+        cmd.arg("--project");
+        cmd.arg(project);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("TM_TEST_MOCK_PROVIDER", "1");
+        cmd.env("TM_HOME", home);
+        cmd.env("TM_NOTIFY", "0");
+        if let Some(path) = path {
+            cmd.env("PATH", path);
+        }
+        cmd
+    }
+
+    /// Both Unicode and ASCII locales draw a prompt ending just above the status footer.
+    /// Check both borders at full width so a stale, clipped or shifted frame cannot pass.
+    fn has_fresh_layout(screen: &[String], cols: usize, rows: usize) -> bool {
+        if screen.len() != rows || rows < 4 || cols < 2 {
+            return false;
+        }
+        let top = &screen[rows - 4];
+        let bottom = &screen[rows - 2];
+        let ascii = format!("+{}+", "-".repeat(cols - 2));
+        let line = "─".repeat(cols - 2);
+        ((top == &ascii && bottom == &ascii)
+            || (top == &format!("╭{line}╮") && bottom == &format!("╰{line}╯")))
+            && screen[rows - 1].contains("mock/m1")
+    }
+
+    fn check_fullscreen(pty: &mut support::Pty, cols: usize, rows: usize) {
+        assert!(
+            wait_until(WAIT, || {
+                pty.alternate_screen()
+                    && pty.bracketed_paste()
+                    && pty.mouse_capture()
+                    && !pty.local_modes_restored()
+                    && has_fresh_layout(&pty.screen(), cols, rows)
+            }),
+            "expected fullscreen at {cols}x{rows}, got {:#?}",
+            pty.screen()
+        );
+    }
+
+    fn start_draft(pty: &mut support::Pty) {
+        pty.write(b"draft-").unwrap();
+        assert!(has(&pty.wait_for("draft-", SHORT_WAIT), "draft-"));
+    }
+
+    fn finish_draft(pty: &mut support::Pty, suffix: &str) {
+        pty.write(suffix.as_bytes()).unwrap();
+        let text = &format!("draft-{suffix}");
+        assert!(has(&pty.wait_for(text, SHORT_WAIT), text));
+        pty.write(&[0x15]).unwrap(); // Ctrl-U
+        assert!(!has(&pty.wait_until_gone(text, SHORT_WAIT), text));
+    }
+
+    fn quit_and_check_shell(pty: &mut support::Pty, guard: &mut ChildCleanupGuard) {
+        pty.write(&[0x04]).unwrap(); // Ctrl-D
+        let ok = pty.wait(WAIT).unwrap();
+        guard.disarm();
+        assert!(ok, "tm must exit successfully");
+        assert!(wait_until(SHORT_WAIT, || !pty.alternate_screen()
+            && !pty.bracketed_paste()
+            && !pty.mouse_capture()));
+        assert!(pty.local_modes_restored());
+    }
+
+    #[test]
+    fn tui_suspend_twice_with_resizes_while_stopped_repaints_fresh_geometry() {
+        let project = init_project();
+        let home = tempfile::tempdir().unwrap();
+        let cmd = tm_command(project.path(), home.path(), None);
+        let mut pty = support::Pty::spawn(cmd, 100, 30).unwrap();
+        let pid = pty.pid().unwrap();
+        let mut guard = ChildCleanupGuard::new(pid);
+        check_fullscreen(&mut pty, 100, 30);
+        for (cols, rows, text) in [(60, 20, "cycle1-ok"), (120, 36, "cycle2-ok")] {
+            start_draft(&mut pty);
+            send_signal("TSTP", pid);
+            assert!(wait_until(SHORT_WAIT, || is_stopped(pid)));
+            assert!(wait_until(SHORT_WAIT, || !pty.alternate_screen()
+                && !pty.bracketed_paste()
+                && !pty.mouse_capture()));
+            assert!(pty.is_running() && pty.local_modes_restored());
+            pty.resize(cols, rows);
+            send_signal("CONT", pid);
+            assert!(wait_until(SHORT_WAIT, || !is_stopped(pid)));
+            check_fullscreen(&mut pty, usize::from(cols), usize::from(rows));
+            finish_draft(&mut pty, text);
+        }
+        quit_and_check_shell(&mut pty, &mut guard);
+    }
+
+    #[test]
+    fn tui_suspend_delivery_failure_reenters_fullscreen_and_keeps_running() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Only the child sees this failing kill command. The parent delivers a real SIGTSTP.
+        let project = init_project();
+        let home = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let shim = bin.path().join("kill");
+        std::fs::write(&shim, "#!/bin/sh\necho refusing-stop-for-$2 >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut path = bin.path().as_os_str().to_owned();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let cmd = tm_command(project.path(), home.path(), Some(&path));
+        let mut pty = support::Pty::spawn(cmd, 100, 30).unwrap();
+        let pid = pty.pid().unwrap();
+        let mut guard = ChildCleanupGuard::new(pid);
+        check_fullscreen(&mut pty, 100, 30);
+        start_draft(&mut pty);
+        send_signal("TSTP", pid);
+        assert!(
+            wait_until(SHORT_WAIT, || {
+                let output = pty.transcript();
+                let Some((_, after_exit)) = output.split_once("\x1b[?1049l") else {
+                    return false;
+                };
+                let Some((error, _)) = after_exit.split_once("\x1b[?1049h") else {
+                    return false;
+                };
+                error.contains(&format!("refusing-stop-for-{pid}"))
+                    && error.contains("couldn't suspend")
+            }),
+            "expected exit, failed stop and re-entry in that order"
+        );
+        assert!(pty.is_running() && !is_stopped(pid));
+        check_fullscreen(&mut pty, 100, 30);
+        finish_draft(&mut pty, "still-here");
+        quit_and_check_shell(&mut pty, &mut guard);
+    }
 }
