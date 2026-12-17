@@ -45,8 +45,9 @@ export interface ProjectStoreSnapshot {
   /** Events seen since the client first connected, most recent last — the Status view's input. */
   recentEvents: WireEvent[];
   /**
-   * Whether the history replay has caught up with the first snapshot's head. Until then an
-   * empty timeline or a missing submission summary means "not read yet", not "none".
+   * Whether the history replay has caught up with the current snapshot's head (including after a
+   * reconnect `seed()` with offline events). Until then an empty timeline or a missing submission
+   * summary means "not read yet", not "none".
    */
   historyReady: boolean;
 }
@@ -136,7 +137,7 @@ export class ProjectStore {
       activity: new Map(this.activity),
       timelines: new Map(this.timelines),
       recentEvents: [...this.recentEvents],
-      historyReady: this.liveSince !== null && this.historySeq >= this.liveSince,
+      historyReady: this.liveSince !== null && this.historySeq >= this.head,
     };
   }
 
@@ -236,17 +237,24 @@ export class ProjectStore {
           | undefined;
         delete fields.evidence_attached;
         if (attached && typeof attached.artifact === "string") {
-          this.evidence = [
-            ...this.evidence,
-            {
-              ticket: ticketId,
-              kind: attached.kind ?? "review",
-              artifact: attached.artifact,
-              produced_by: event.actor,
-              ts: event.ts,
-              summary: attached.summary ?? "",
-            },
-          ];
+          const nextEntry: Evidence = {
+            ticket: ticketId,
+            kind: attached.kind ?? "review",
+            artifact: attached.artifact,
+            produced_by: event.actor,
+            ts: event.ts,
+            summary: attached.summary ?? "",
+          };
+          const existingIndex = this.evidence.findIndex(
+            (entry) => entry.ticket === ticketId && entry.artifact === attached.artifact,
+          );
+          if (existingIndex === -1) {
+            this.evidence = [...this.evidence, nextEntry];
+          } else {
+            const updated = [...this.evidence];
+            updated[existingIndex] = nextEntry;
+            this.evidence = updated;
+          }
         }
         if (Object.keys(fields).length > 0) {
           this.patchTicket(ticketId, { ...(fields as Partial<Ticket>), updated: event.ts });

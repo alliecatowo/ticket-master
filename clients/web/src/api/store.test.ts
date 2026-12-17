@@ -142,4 +142,160 @@ describe("ProjectStore", () => {
     );
     expect(store.snapshot().tickets.get("T-1")?.state).toBe("escalated");
   });
+
+  it("upserts live ticket.updated evidence_attached by (ticket, artifact) without duplicates", () => {
+    const store = new ProjectStore();
+    store.seed({
+      ...snapshot,
+      head: 2,
+      evidence: [
+        {
+          ticket: "T-1",
+          kind: "command_output",
+          artifact: "ART-000000000001",
+          produced_by: "agent:w1",
+          ts: "2026-01-01T00:00:00Z",
+          summary: "initial output",
+        },
+      ],
+    });
+    // Live update re-attaching the same (T-1, ART-000000000001) replaces in place rather than duplicating.
+    store.apply(
+      event({
+        seq: 3,
+        kind: "ticket.updated",
+        subject: "T-1",
+        actor: "agent:w1",
+        ts: "2026-01-01T00:01:00Z",
+        payload: {
+          ticket: "T-1",
+          fields: {
+            evidence_attached: {
+              kind: "review",
+              artifact: "ART-000000000001",
+              summary: "submission evidence",
+            },
+          },
+        },
+      }),
+    );
+    // Live update attaching a new artifact appends cleanly; re-attaching it again still upserts.
+    store.apply(
+      event({
+        seq: 4,
+        kind: "ticket.updated",
+        subject: "T-1",
+        actor: "agent:w1",
+        ts: "2026-01-01T00:02:00Z",
+        payload: {
+          ticket: "T-1",
+          fields: {
+            evidence_attached: {
+              kind: "review",
+              artifact: "ART-000000000002",
+              summary: "second artifact",
+            },
+          },
+        },
+      }),
+    );
+    store.apply(
+      event({
+        seq: 5,
+        kind: "ticket.updated",
+        subject: "T-1",
+        actor: "agent:w1",
+        ts: "2026-01-01T00:03:00Z",
+        payload: {
+          ticket: "T-1",
+          fields: {
+            evidence_attached: {
+              kind: "review",
+              artifact: "ART-000000000002",
+              summary: "updated second artifact",
+            },
+          },
+        },
+      }),
+    );
+    // The same artifact on a different ticket stays a distinct row.
+    store.apply(
+      event({
+        seq: 6,
+        kind: "ticket.updated",
+        subject: "T-2",
+        actor: "agent:w2",
+        ts: "2026-01-01T00:04:00Z",
+        payload: {
+          ticket: "T-2",
+          fields: {
+            evidence_attached: {
+              kind: "review",
+              artifact: "ART-000000000001",
+              summary: "other ticket reference",
+            },
+          },
+        },
+      }),
+    );
+
+    const evidence = store.snapshot().evidence;
+    expect(evidence).toHaveLength(3);
+    expect(evidence).toEqual([
+      {
+        ticket: "T-1",
+        kind: "review",
+        artifact: "ART-000000000001",
+        produced_by: "agent:w1",
+        ts: "2026-01-01T00:01:00Z",
+        summary: "submission evidence",
+      },
+      {
+        ticket: "T-1",
+        kind: "review",
+        artifact: "ART-000000000002",
+        produced_by: "agent:w1",
+        ts: "2026-01-01T00:03:00Z",
+        summary: "updated second artifact",
+      },
+      {
+        ticket: "T-2",
+        kind: "review",
+        artifact: "ART-000000000001",
+        produced_by: "agent:w2",
+        ts: "2026-01-01T00:04:00Z",
+        summary: "other ticket reference",
+      },
+    ]);
+  });
+
+  it("flips historyReady false when reconnect seed advances head past historySeq until SSE replay catches up without timeline duplicates", () => {
+    const store = new ProjectStore();
+    store.seed({ ...snapshot, head: 2 });
+    store.apply(event({ seq: 1, payload: { ticket: "T-1", from: "ready", to: "leased" } }));
+    store.apply(event({ seq: 2, payload: { ticket: "T-1", from: "leased", to: "running" } }));
+    expect(store.snapshot().historyReady).toBe(true);
+    expect(store.snapshot().timelines.get("T-1")?.map((e) => e.seq)).toEqual([1, 2]);
+
+    // Server restarts after committing offline events 3 and 4.
+    expect(store.seed({ ...snapshot, head: 4 })).toBe("resume");
+    expect(store.snapshot().historyReady).toBe(false);
+
+    // Overlapping replay of seq 2 is ignored (no duplicate timeline event).
+    expect(store.apply(event({ seq: 2, payload: { ticket: "T-1", from: "leased", to: "running" } }))).toBe(false);
+    expect(store.snapshot().historyReady).toBe(false);
+    expect(store.snapshot().timelines.get("T-1")?.map((e) => e.seq)).toEqual([1, 2]);
+
+    // Catching up through seq 3 keeps historyReady false until seq 4 reaches head.
+    expect(
+      store.apply(event({ seq: 3, kind: "ticket.submitted", payload: { ticket: "T-1", summary: "offline work" } })),
+    ).toBe(true);
+    expect(store.snapshot().historyReady).toBe(false);
+
+    expect(store.apply(event({ seq: 4, payload: { ticket: "T-1", from: "running", to: "submitted" } }))).toBe(true);
+    const view = store.snapshot();
+    expect(view.historyReady).toBe(true);
+    expect(view.timelines.get("T-1")?.map((e) => e.seq)).toEqual([1, 2, 3, 4]);
+    expect(view.activity.get("T-1")?.submissionSeq).toBe(3);
+  });
 });
