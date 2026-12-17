@@ -34,6 +34,8 @@
 //!   already live outside the log, spilled to disk).
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -92,6 +94,8 @@ pub struct Store {
     /// default on every constructor below, so an unconfigured `Store` behaves exactly as before
     /// this field existed -- see [`Store::with_decider`].
     decider: Option<Arc<dyn TriageDecider>>,
+    #[cfg(test)]
+    write_blob_bytes: fn(&mut File, &[u8]) -> io::Result<()>,
 }
 
 /// One open [`tm_events::log::Tx`], scoped to a single [`Store::transaction`] call.
@@ -546,6 +550,60 @@ fn redact_artifact_bytes(bytes: Vec<u8>) -> Vec<u8> {
     }
 }
 
+/// Install a content-addressed blob without opening an existing destination for writing.
+/// This helper installs immutable files. A later SQLite failure may leave an unreferenced blob.
+fn install_artifact_blob(
+    path: &Path,
+    hash: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> tm_types::Result<()> {
+    if verify_artifact_blob(path, hash)? {
+        return Ok(());
+    }
+
+    let parent = path.parent().ok_or_else(|| {
+        TmError::storage(format!("artifact path has no parent: {}", path.display()))
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    write(staged.as_file_mut())?;
+    staged.as_file().sync_all()?;
+
+    match staged.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            if error.error.kind() == io::ErrorKind::AlreadyExists
+                && verify_artifact_blob(path, hash)?
+            {
+                return Ok(());
+            }
+            Err(error.error.into())
+        }
+    }
+}
+
+/// Check the content-addressed destination if it exists. Never replace even a corrupt blob.
+fn verify_artifact_blob(path: &Path, hash: &str) -> tm_types::Result<bool> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if blake3::Hasher::new()
+        .update_reader(file)?
+        .finalize()
+        .to_hex()
+        .as_str()
+        != hash
+    {
+        return Err(TmError::storage(format!(
+            "artifact blob {} does not match its content hash",
+            path.display()
+        )));
+    }
+    Ok(true)
+}
+
 impl Store {
     /// Open (creating if absent) the project rooted at `project_root`, using the real wall clock
     /// and a fresh [`tm_types::CounterIds`] restored from persisted counters. Prefer
@@ -570,7 +628,7 @@ impl Store {
             crate::schema::migrate(&mut conn, clock.as_ref())?;
             Self::read_counters(&conn)?
         };
-        let ids: Arc<dyn IdSource> = Arc::new(CounterIds::with_counters(counters, 0));
+        let ids: Arc<dyn IdSource> = Arc::new(CounterIds::with_artifact_entropy(counters));
         Store::open_with_at(state_dir, clock, ids)
     }
 
@@ -606,6 +664,8 @@ impl Store {
             ids,
             state_dir: state_dir.to_path_buf(),
             decider: None,
+            #[cfg(test)]
+            write_blob_bytes: File::write_all,
         })
     }
 
@@ -2148,12 +2208,6 @@ impl Store {
         let meta = tm_auth::redact_json(&meta);
         let id = ArtifactId::new(self.ids.next(IdKind::Artifact).as_str())?;
         let (hash, storage) = crate::artifact::plan_storage(&self.state_dir, &bytes);
-        if let ArtifactStorage::OnDisk(path) = &storage {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(path, &bytes)?;
-        }
         let storage_text = encode_artifact_storage(&storage);
         let kind_text = to_json_text(&kind)?;
         let meta_text = serde_json::to_string(&meta).map_err(TmError::from)?;
@@ -2161,9 +2215,17 @@ impl Store {
         let insert_id = id.clone();
         let media_type_for_sql = media_type.clone();
         let storage_text_for_sql = storage_text.clone();
+        #[cfg(test)]
+        let write_blob_bytes = self.write_blob_bytes;
+        #[cfg(not(test))]
+        let write_blob_bytes = File::write_all;
 
         self.run_command_with_extra(
-            move |_view| {
+            move |view| {
+                if view.artifacts.contains_key(&id) {
+                    return Err(TmError::conflict(format!("artifact ID {id} is already in use")));
+                }
+
                 Ok(vec![EventDraft::new(
                     actor,
                     Id::from(id.clone()),
@@ -2194,6 +2256,9 @@ impl Store {
                         ],
                     )
                     .map_err(storage_err)?;
+                if let ArtifactStorage::OnDisk(path) = &storage {
+                    install_artifact_blob(path, &hash, |file| write_blob_bytes(file, &bytes))?;
+                }
                 Ok(())
             },
         )
@@ -5108,6 +5173,141 @@ mod tests {
             ArtifactStorage::Inline(_) => panic!("bytes over INLINE_LIMIT_BYTES must spill"),
         }
         assert!(!tmp.path().join(".tm").exists());
+    }
+
+    #[test]
+    fn an_artifact_id_collision_does_not_replace_metadata_or_write_another_blob() {
+        let (dir, original_store) = open_store();
+        let original = vec![b'a'; crate::artifact::INLINE_LIMIT_BYTES + 1];
+        let original_events = original_store
+            .store_artifact(
+                ArtifactKind::Report,
+                "text/plain".into(),
+                original.clone(),
+                serde_json::json!({ "candidate": "original" }),
+                None,
+                actor(),
+            )
+            .expect("store original artifact");
+        let id = ArtifactId::new(original_events[0].subject.as_str()).expect("artifact ID");
+        let original_artifact = original_store.view().expect("view").artifacts[&id].clone();
+
+        // A second deterministic source with the same starting seed forces the same generated ID.
+        let reopened = Store::open_with(
+            dir.path(),
+            Arc::new(FixedClock::epoch()),
+            Arc::new(CounterIds::new()),
+        )
+        .expect("open with colliding ID source");
+        let collision = reopened
+            .store_artifact(
+                ArtifactKind::File,
+                "application/octet-stream".into(),
+                vec![b'b'; original.len()],
+                serde_json::json!({ "candidate": "replacement" }),
+                None,
+                actor(),
+            )
+            .expect_err("the generated ID is already in use");
+        assert!(matches!(collision, TmError::Conflict(_)));
+
+        let view = reopened.view().expect("view after conflict");
+        assert_eq!(view.artifacts.len(), 1);
+        assert_eq!(view.artifacts[&id], original_artifact);
+        let ArtifactStorage::OnDisk(path) = &original_artifact.storage else {
+            panic!("large fixture must spill");
+        };
+        assert_eq!(std::fs::read(path).expect("original bytes"), original);
+        assert_eq!(
+            std::fs::read_dir(reopened.state_dir().join("artifacts"))
+                .expect("artifact blobs")
+                .count(),
+            1
+        );
+        assert_eq!(
+            reopened
+                .event_count_for(&id.into())
+                .expect("artifact events"),
+            1
+        );
+    }
+
+    #[test]
+    fn shared_blobs_are_reused_and_failed_fresh_spills_leave_no_event() {
+        let (dir, mut store) = open_store();
+        let original = vec![b'a'; crate::artifact::INLINE_LIMIT_BYTES + 1];
+        let report = |store: &Store, bytes| {
+            store.store_artifact(
+                ArtifactKind::Report,
+                "text/plain".into(),
+                bytes,
+                serde_json::json!({}),
+                None,
+                actor(),
+            )
+        };
+        let first = report(&store, original.clone()).expect("store original report");
+        let first_id = ArtifactId::new(first[0].subject.as_str()).expect("first artifact ID");
+
+        // Opening an existing blob for writing must not be needed. A fresh spill using this
+        // writer gets a partial temporary file and fails before installing a destination.
+        store.write_blob_bytes = |file, bytes| {
+            file.write_all(&bytes[..8])?;
+            Err(io::Error::other("fixture spill write failure"))
+        };
+        let second = report(&store, original.clone()).expect("reuse the existing verified blob");
+        let second_id = ArtifactId::new(second[0].subject.as_str()).expect("second artifact ID");
+        assert_ne!(first_id, second_id);
+
+        let fresh = vec![b'b'; original.len()];
+        let fresh_hash = crate::artifact::hash_bytes(&fresh);
+        let failure = report(&store, fresh).expect_err("simulate a partial write to a fresh blob");
+        assert!(failure.to_string().contains("fixture spill write failure"));
+        drop(store);
+
+        let reopened = Store::open(dir.path()).expect("reopen fixture");
+        let view = reopened.view().expect("artifact view");
+        assert_eq!(view.artifacts.len(), 2);
+        let first = &view.artifacts[&first_id];
+        let second = &view.artifacts[&second_id];
+        assert_eq!(first.hash, crate::artifact::hash_bytes(&original));
+        assert_eq!(second.hash, first.hash);
+        assert_eq!(second.storage, first.storage);
+        let ArtifactStorage::OnDisk(path) = &first.storage else {
+            panic!("large fixture must spill");
+        };
+        assert_eq!(std::fs::read(path).expect("read original blob"), original);
+        let blobs = reopened.state_dir().join("artifacts");
+        assert!(!blobs.join(fresh_hash).exists());
+        assert_eq!(std::fs::read_dir(blobs).expect("artifact blobs").count(), 1);
+        assert_eq!(
+            reopened.log.read_from(1, 3).expect("artifact events").len(),
+            2
+        );
+        assert!(reopened.log.verify_chain().expect("event chain").is_valid());
+    }
+
+    #[test]
+    fn an_artifact_install_race_verifies_the_existing_winner() {
+        let bytes = b"intended artifact bytes";
+        let hash = crate::artifact::hash_bytes(bytes);
+        for winner in [bytes.as_slice(), b"unrelated bytes".as_slice()] {
+            let dir = TempDir::new().expect("fixture");
+            let path = dir.path().join(&hash);
+            let result = install_artifact_blob(&path, &hash, |staged| {
+                staged.write_all(bytes)?;
+                // Create the competing destination after the initial existence check.
+                std::fs::write(&path, winner)
+            });
+            assert_eq!(result.is_ok(), winner == bytes);
+            assert_eq!(std::fs::read(&path).expect("read winner"), winner);
+            assert_eq!(
+                std::fs::read_dir(dir.path())
+                    .expect("artifact blobs")
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]
