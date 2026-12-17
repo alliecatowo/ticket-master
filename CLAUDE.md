@@ -621,8 +621,9 @@ All three can be memory-heavy on a large workspace; if one causes trouble on thi
   `tm serve`'s `/tickets/{id}/transition` offer the same three.
 - `tm ticket context <ID>` shows the context pack a ticket's next attempt would be given —
   admitted and dropped sections with token counts — without spending an attempt.
-- `tm ticket show <ID>` includes actual tokens and wall time summed from that ticket's recorded
-  usage events, separately from its budget limits; tickets with no recorded usage show zero.
+- `tm ticket show <ID>` shows the latest submission summary and the evidence attached to the
+  ticket. It also shows tokens and wall time from recorded usage, separately from the budget
+  limits. Tickets with no recorded usage show zero.
 - A completed `tm run` submission includes elapsed seconds and aggregate tokens from its recorded
   provider usage. Set `TM_AGENT_MAX_PROVIDER_CALLS` to a positive integer to stop before an
   additional provider call; the run reports the limit and preserves work and evidence already
