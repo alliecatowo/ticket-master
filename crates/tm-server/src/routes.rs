@@ -696,8 +696,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn get_state(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
-    let view = state.store.view()?;
-    let head = state.events.head()?;
+    let (view, head) = state.store.view_with_head()?;
     Ok(Json(json!({
         "head": head,
         "workers": state.config.workers,
@@ -1454,8 +1453,7 @@ async fn get_harness(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn get_metrics(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
-    let view = state.store.view()?;
-    let head = state.events.head()?;
+    let (view, head) = state.store.view_with_head()?;
     let mut by_state: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for ticket in view.tickets.values() {
         *by_state
