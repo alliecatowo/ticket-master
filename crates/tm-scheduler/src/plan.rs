@@ -129,7 +129,19 @@ pub fn plan(
         }
     }
     let reversions = LeaseStore::expire_due(&LiveLeaseAdapter(&view.live_leases), now);
-    let expired_tickets: BTreeSet<TicketId> = reversions.iter().map(|r| r.ticket.clone()).collect();
+    // Only leases whose tickets are still `Leased` or `Running` actually revert to `Ready` and
+    // free an in-flight admission slot. A stale lease row left behind on an already-`Submitted`,
+    // `Auditing`, `Closed`, or `Cancelled` ticket still needs `ExpireLease` cleanup, but must
+    // never be re-queued for dispatch.
+    let expired_in_flight_tickets: BTreeSet<TicketId> = reversions
+        .iter()
+        .filter(|r| {
+            view.tickets
+                .get(&r.ticket)
+                .is_some_and(|t| matches!(t.state, TicketState::Leased | TicketState::Running))
+        })
+        .map(|r| r.ticket.clone())
+        .collect();
     for reversion in &reversions {
         actions.push(SchedulerAction::ExpireLease(reversion.lease.clone()));
     }
@@ -182,9 +194,9 @@ pub fn plan(
     }
 
     // Phase 4: admission + selection.
-    let mut gate = AdmissionGate::from_view(view, 0);
+    let mut gate = AdmissionGate::from_view_excluding(view, 0, &expired_in_flight_tickets);
     let mut ranked = rank_ready(view, policy);
-    for expired in &expired_tickets {
+    for expired in &expired_in_flight_tickets {
         if !ranked.contains(expired) {
             ranked.push(expired.clone());
         }
@@ -710,5 +722,64 @@ mod tests {
         let view = view_of(vec![], graph);
         let actions = plan(&view, Timestamp::EPOCH, &no_roles_policy());
         assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn expired_running_lease_at_project_ceiling_one_emits_expire_and_lease_in_same_tick() {
+        let graph = DependencyGraph::build(vec![tid("T-1")], vec![], vec![]);
+        let mut view = view_of(vec![base_ticket("T-1", TicketState::Running)], graph);
+        let lease = Lease {
+            id: LeaseId::new("L-000000000001").unwrap(),
+            ticket: tid("T-1"),
+            holder: tm_types::ParticipantId::system(),
+            authority: Authority::none(),
+            resources: Vec::new(),
+            acquired: Timestamp::EPOCH,
+            heartbeat: Timestamp::EPOCH,
+            ttl_seconds: 10,
+            epoch: 1,
+        };
+        view.live_leases.insert(lease.id.clone(), lease.clone());
+
+        let mut policy = all_roles_policy();
+        policy.max_in_flight_per_project = 1;
+        let now = Timestamp::EPOCH.plus_seconds(15);
+
+        let actions = plan(&view, now, &policy);
+        assert_eq!(
+            actions,
+            vec![
+                SchedulerAction::ExpireLease(lease.id),
+                SchedulerAction::Lease {
+                    ticket: tid("T-1"),
+                    executor: Role::CoderFast,
+                    ttl_seconds: policy.default_lease_ttl_seconds,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn expired_lease_on_submitted_ticket_emits_only_expire_lease_and_not_lease() {
+        let graph = DependencyGraph::build(vec![tid("T-1")], vec![], vec![]);
+        let mut view = view_of(vec![base_ticket("T-1", TicketState::Submitted)], graph);
+        let lease = Lease {
+            id: LeaseId::new("L-000000000002").unwrap(),
+            ticket: tid("T-1"),
+            holder: tm_types::ParticipantId::system(),
+            authority: Authority::none(),
+            resources: Vec::new(),
+            acquired: Timestamp::EPOCH,
+            heartbeat: Timestamp::EPOCH,
+            ttl_seconds: 10,
+            epoch: 1,
+        };
+        view.live_leases.insert(lease.id.clone(), lease.clone());
+
+        let policy = all_roles_policy();
+        let now = Timestamp::EPOCH.plus_seconds(15);
+
+        let actions = plan(&view, now, &policy);
+        assert_eq!(actions, vec![SchedulerAction::ExpireLease(lease.id)]);
     }
 }

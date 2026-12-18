@@ -5,6 +5,7 @@ import type {
   StateSnapshot,
   Ticket,
   TicketId,
+  TicketReview,
   TransitionRequest,
   WireEvent,
 } from "./types";
@@ -64,6 +65,30 @@ export function describeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * User-facing mutation error that preserves HTTP `status` and server `code` across `act()`,
+ * while keeping `message` identical to `describeError(err)`.
+ */
+export class ActionRequestError extends Error {
+  readonly status: number | null;
+  readonly code: string | null;
+
+  constructor(cause: unknown) {
+    super(describeError(cause));
+    this.name = "ActionRequestError";
+    this.status = cause instanceof HttpError ? cause.status : null;
+    this.code = cause instanceof HttpError ? cause.code : null;
+  }
+}
+
+/** True when a mutation failed with HTTP `409 Conflict` (stale submission or moved-on state). */
+export function isConflictError(err: unknown): boolean {
+  if (err instanceof ActionRequestError || err instanceof HttpError) {
+    return err.status === 409;
+  }
+  return false;
+}
+
 function stripPrefix(message: string): string {
   return message.replace(/^(authority denied|invalid transition|conflict):\s*/i, "");
 }
@@ -71,8 +96,8 @@ function stripPrefix(message: string): string {
 /** Every ticket action the web client offers, matching the TUI's per-state choices. */
 export type TicketAction =
   | { type: "queue" }
-  | { type: "accept"; note?: string | null }
-  | { type: "reject"; reason: string }
+  | { type: "accept"; note?: string | null; expectedSubmissionSeq?: number }
+  | { type: "reject"; reason: string; expectedSubmissionSeq?: number }
   | { type: "retry"; guidance?: string | null }
   | { type: "cancel"; reason?: string | null };
 
@@ -80,6 +105,7 @@ export type TicketAction =
  * The exact `POST /tickets/:id/transition` body for `action`, acting as `actor`. Pure, so the
  * wire shapes are unit-tested (`client.test.ts`). Optional text is trimmed and sent as `null`
  * when empty; `reject` requires a reason (the server would accept an empty one, the TUI does not).
+ * `expected_submission_seq` is included only when provided so legacy callers keep exact JSON shape.
  */
 export function transitionBody(action: TicketAction, actor: string): TransitionRequest {
   const text = (value: string | null | undefined) => {
@@ -89,12 +115,27 @@ export function transitionBody(action: TicketAction, actor: string): TransitionR
   switch (action.type) {
     case "queue":
       return { activate: { actor } };
-    case "accept":
-      return { accept: { note: text(action.note), actor } };
+    case "accept": {
+      const accept: { note: string | null; actor: string; expected_submission_seq?: number } = {
+        note: text(action.note),
+        actor,
+      };
+      if (action.expectedSubmissionSeq !== undefined) {
+        accept.expected_submission_seq = action.expectedSubmissionSeq;
+      }
+      return { accept };
+    }
     case "reject": {
       const reason = text(action.reason);
       if (!reason) throw new Error("A rejection needs a reason, so the next attempt knows what to fix.");
-      return { reject: { reason, actor } };
+      const reject: { reason: string; actor: string; expected_submission_seq?: number } = {
+        reason,
+        actor,
+      };
+      if (action.expectedSubmissionSeq !== undefined) {
+        reject.expected_submission_seq = action.expectedSubmissionSeq;
+      }
+      return { reject };
     }
     case "retry":
       return { retry: { guidance: text(action.guidance), actor } };
@@ -170,6 +211,10 @@ export class TicketmasterClient {
 
   getTicket(id: TicketId): Promise<Ticket> {
     return this.request(`/tickets/${encodeURIComponent(id)}`);
+  }
+
+  getTicketReview(id: TicketId): Promise<TicketReview> {
+    return this.request(`/tickets/${encodeURIComponent(id)}/review`);
   }
 
   getPresence(): Promise<PresenceSnapshot> {

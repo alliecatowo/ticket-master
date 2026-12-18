@@ -36,6 +36,10 @@
     },
     "commands": [
       {
+        "command": "ticketmaster.setServerToken",
+        "title": "Ticketmaster: Set Server Token"
+      },
+      {
         "command": "ticketmaster.refresh",
         "title": "Ticketmaster: Refresh",
         "icon": "$(refresh)"
@@ -43,6 +47,10 @@
       {
         "command": "ticketmaster.openTicket",
         "title": "Ticketmaster: Open Ticket"
+      },
+      {
+        "command": "ticketmaster.reviewTicket",
+        "title": "Ticketmaster: Review Ticket"
       },
       {
         "command": "ticketmaster.claimTicket",
@@ -72,7 +80,11 @@
       "view/item/context": [
         {
           "command": "ticketmaster.openTicket",
-          "when": "view == ticketmaster.milestonesView && viewItem == ticket"
+          "when": "view == ticketmaster.milestonesView && (viewItem == ticket || viewItem == ticket.submitted)"
+        },
+        {
+          "command": "ticketmaster.reviewTicket",
+          "when": "view == ticketmaster.milestonesView && viewItem == ticket.submitted"
         },
         {
           "command": "ticketmaster.claimTicket",
@@ -93,7 +105,7 @@
         "ticketmaster.serverUrl": {
           "type": "string",
           "default": "http://127.0.0.1:4180",
-          "description": "Base URL of the tm-server instance for this project (see SPEC.md section 14)."
+          "description": "HTTPS URL of tm-server, or an HTTP URL on loopback. Include a reverse-proxy path if needed. Reload the window after changing this setting."
         }
       }
     }
@@ -103,7 +115,8 @@
     "build": "tsc --noEmit -p ./ && node esbuild.mjs",
     "watch": "tsc -w -p ./",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "test:live": "node test/live-activation-fixture.mjs"
   },
   "dependencies": {
     "@ticketmaster/client": "link:../ts"

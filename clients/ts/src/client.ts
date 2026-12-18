@@ -30,12 +30,14 @@ import type {
   SessionId,
   Ticket,
   TicketId,
+  TicketReview,
   TransitionCommand,
   UpdateTicketInput,
   WireEvent,
 } from "./domain.js";
 import { TicketmasterApiError } from "./domain.js";
 import { subscribeToEvents, type ReconnectOptions } from "./sse.js";
+import { serverRoute } from "./serverUrl.js";
 
 export interface TicketmasterClientOptions {
   /** Base URL of the server, e.g. `http://127.0.0.1:4173`. */
@@ -58,7 +60,7 @@ export class TicketmasterClient {
   }
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const url = new URL(path, this.baseUrl);
+    const url = serverRoute(this.baseUrl, path);
     const headers: Record<string, string> = {};
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -122,6 +124,10 @@ export class TicketmasterClient {
 
   getTicket(id: TicketId): Promise<Ticket> {
     return this.request("GET", `/tickets/${encodeURIComponent(id)}`);
+  }
+
+  getTicketReview(id: TicketId): Promise<TicketReview> {
+    return this.request("GET", `/tickets/${encodeURIComponent(id)}/review`);
   }
 
   updateTicket(id: TicketId, input: UpdateTicketInput): Promise<Ticket> {
