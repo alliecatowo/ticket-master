@@ -566,26 +566,65 @@ pub fn ticket_show(
     renderer: &Renderer,
 ) -> tm_types::Result<()> {
     let ticket_id = TicketId::new(&args.ticket)?;
-    let view = project.store.view()?;
+    let (view, events) = project.store.view_with_events()?;
 
     let ticket = view
         .tickets
         .get(&ticket_id)
         .ok_or_else(|| TmError::not_found("ticket", &ticket_id))?;
-    let events = crate::stats::read_all_events(project)?;
     let usage = crate::stats::ticket_usage(&events, &ticket_id);
+    let review = tm_core::review::Submission::latest(&events, &ticket_id);
+    let submission = review.as_ref().map(|review| review.summary.as_str());
+    let submission_evidence = review
+        .as_ref()
+        .map_or(&[][..], |review| review.evidence.as_slice());
+    let evidence: Vec<_> = view
+        .evidence
+        .iter()
+        .filter(|item| item.ticket == ticket_id)
+        .collect();
 
     if renderer.is_json() {
         let mut json = serde_json::to_value(ticket).map_err(TmError::from)?;
-        json.as_object_mut()
-            .expect("ticket serializes as an object")
-            .insert(
-                "usage".to_string(),
-                serde_json::to_value(usage).map_err(TmError::from)?,
-            );
+        let fields = json
+            .as_object_mut()
+            .expect("ticket serializes as an object");
+        fields.insert("usage".to_string(), serde_json::to_value(usage)?);
+        fields.insert("submission".to_string(), serde_json::to_value(submission)?);
+        fields.insert("evidence".to_string(), serde_json::to_value(evidence)?);
+        fields.insert(
+            "submission_evidence".to_string(),
+            serde_json::to_value(submission_evidence)?,
+        );
         renderer.emit(&json, "")?;
     } else {
-        renderer.emit(ticket, &format_ticket_text(ticket, usage))?;
+        let mut text = format_ticket_text(ticket, usage);
+        if let Some(summary) = submission {
+            text.push_str("\nLatest submission\n");
+            text.push_str(&tm_types::sanitize::sanitize(summary));
+            text.push('\n');
+        }
+        if !submission_evidence.is_empty() {
+            text.push_str("\nLatest submission evidence\n");
+            for item in submission_evidence {
+                text.push_str(&format!("  {}\n", overview::evidence_line(item)));
+            }
+        }
+        let other_evidence: Vec<_> = evidence
+            .into_iter()
+            .filter(|item| {
+                !submission_evidence
+                    .iter()
+                    .any(|current| current.artifact == item.artifact)
+            })
+            .collect();
+        if !other_evidence.is_empty() {
+            text.push_str("\nOther ticket evidence (history and unscoped checks)\n");
+            for item in other_evidence {
+                text.push_str(&format!("  {}\n", overview::evidence_line(item)));
+            }
+        }
+        renderer.emit(ticket, &text)?;
     }
 
     Ok(())

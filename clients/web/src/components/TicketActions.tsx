@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from "react";
-import type { TicketAction } from "../api/client";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { isConflictError, type TicketAction } from "../api/client";
+import type { TicketReview, TicketState } from "../api/types";
 import { useTicketmaster } from "../hooks/useTicketmaster";
 import {
   canCancel,
   CHOICE_LABEL,
   CHOICE_NEEDS_TEXT,
   choicesFor,
+  stateWord,
   type Choice,
   type TicketOverview,
 } from "../views/ticketsModel";
@@ -34,12 +36,24 @@ const DONE: Record<Choice | "cancel", string> = {
   cancel: "Cancelled",
 };
 
-function actionFor(choice: Choice | "cancel", text: string): TicketAction {
+function isReviewChoice(choice: Choice | "cancel"): boolean {
+  return choice === "accept" || choice === "reject";
+}
+
+function actionFor(
+  choice: Choice | "cancel",
+  text: string,
+  expectedSubmissionSeq?: number,
+): TicketAction {
   switch (choice) {
     case "accept":
-      return { type: "accept" };
+      return expectedSubmissionSeq !== undefined
+        ? { type: "accept", expectedSubmissionSeq }
+        : { type: "accept" };
     case "reject":
-      return { type: "reject", reason: text };
+      return expectedSubmissionSeq !== undefined
+        ? { type: "reject", reason: text, expectedSubmissionSeq }
+        : { type: "reject", reason: text };
     case "retry":
       return { type: "retry" };
     case "retry_with_guidance":
@@ -51,71 +65,240 @@ function actionFor(choice: Choice | "cancel", text: string): TicketAction {
   }
 }
 
+function conflictMessage(
+  id: string,
+  fresh: TicketReview | null,
+  hadRejectDraft: boolean,
+  err: unknown,
+): string {
+  if (fresh) {
+    if (fresh.ticket.state === "submitted") {
+      return hadRejectDraft
+        ? `A newer submission arrived for ${id}. Loaded the latest submission and cleared your earlier draft — review it before sending back.`
+        : `A newer submission arrived for ${id}. Loaded the latest submission — review it before deciding again.`;
+    }
+    return hadRejectDraft
+      ? `${id} is no longer awaiting review (it is now ${stateWord(fresh.ticket.state)}). Your earlier draft was cleared.`
+      : `${id} is no longer awaiting review (it is now ${stateWord(fresh.ticket.state)}).`;
+  }
+  const detail = err instanceof Error ? err.message : String(err);
+  return `${detail} Refresh the review before deciding again.`;
+}
+
 /**
  * The actions a ticket's state allows, as in the TUI's peek: a submission offers 1 Accept / 2
  * Reject, an escalated ticket 1 Retry / 2 Retry with guidance, a draft 1 Queue it. Reject and
  * guidance ask for words and refuse an empty answer. Cancel (any non-terminal state) asks for
- * confirmation. `only` limits the choices (Review shows accept/reject inline); `keys` lets `1`/`2`
- * pick a choice when focus is not in a text field.
+ * confirmation. `keys` lets `1`/`2` pick a choice when focus is not in a text field.
  */
 export function TicketActions({
   overview,
   showCancel = true,
   keys = false,
   compact = false,
+  expectedSubmissionSeq,
+  reviewReady = true,
+  reviewError = null,
+  hasNewerSubmission = false,
+  movedOutOfReview = false,
+  liveState,
+  onRefreshReview,
+  onExplicitRefresh,
+  onActionSuccess,
 }: {
   overview: TicketOverview;
   showCancel?: boolean;
   keys?: boolean;
   compact?: boolean;
+  expectedSubmissionSeq?: number;
+  /** When `false` on a `submitted` ticket, Accept/Reject wait until `/review` loads. */
+  reviewReady?: boolean;
+  /** Error message when the latest `/review` load or refresh failed. */
+  reviewError?: string | null;
+  hasNewerSubmission?: boolean;
+  movedOutOfReview?: boolean;
+  liveState?: TicketState;
+  /** Called on `409 Conflict` to load the latest review snapshot before any user retry. */
+  onRefreshReview?: () => Promise<TicketReview | null>;
+  /** Optional override for explicit banner refresh clicks (defaults to `onRefreshReview`). */
+  onExplicitRefresh?: () => Promise<TicketReview | null>;
+  /** Called after this tab's own accept/reject succeeds. */
+  onActionSuccess?: () => void;
 }) {
   const { act, notify } = useTicketmaster();
+  const [prevId, setPrevId] = useState(overview.id);
+  const [prevState, setPrevState] = useState(overview.state);
+  const [prevSubmissionSeq, setPrevSubmissionSeq] = useState(expectedSubmissionSeq);
   const [mode, setMode] = useState<Mode>(null);
   const [text, setText] = useState("");
+  const [draftSubmissionSeq, setDraftSubmissionSeq] = useState<number | undefined>(undefined);
   const [pending, setPending] = useState<Mode>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<string | null>(null);
+  const [draftNotice, setDraftNotice] = useState<string | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
-  const choices = choicesFor(overview.state);
-  const cancellable = showCancel && canCancel(overview.state);
 
-  // A state change (from this action or anyone else's) resets the panel.
-  useEffect(() => {
+  // Reset synchronously on ticket switch or real state/submission replacement (never in a mount
+  // effect, which would race user clicks arriving before passive effects flush). While pinned on
+  // a `submitted` snapshot, `overview.state` and `expectedSubmissionSeq` stay stable across SSE
+  // flicker; they only change when a refresh (via banner or parent Retry) loads a new snapshot.
+  if (prevId !== overview.id) {
+    setPrevId(overview.id);
+    setPrevState(overview.state);
+    setPrevSubmissionSeq(expectedSubmissionSeq);
     setMode(null);
     setText("");
+    setDraftSubmissionSeq(undefined);
     setError(null);
-  }, [overview.state]);
+    setConflict(null);
+    setDraftNotice(null);
+  } else {
+    if (prevState !== overview.state) {
+      setPrevState(overview.state);
+      if (mode === "reject" && prevState === "submitted" && overview.state !== "submitted") {
+        setMode(null);
+        setText("");
+        setDraftSubmissionSeq(undefined);
+        setError(null);
+        setDraftNotice(
+          `Loaded latest state (${stateWord(overview.state)}). Your earlier send-back draft was cleared.`,
+        );
+      } else if (mode !== "reject") {
+        setMode(null);
+        setText("");
+        setDraftSubmissionSeq(undefined);
+        setError(null);
+      }
+    }
+    if (prevSubmissionSeq !== expectedSubmissionSeq) {
+      setPrevSubmissionSeq(expectedSubmissionSeq);
+      if (
+        mode === "reject" &&
+        overview.state === "submitted" &&
+        draftSubmissionSeq !== undefined &&
+        expectedSubmissionSeq !== undefined &&
+        expectedSubmissionSeq !== draftSubmissionSeq
+      ) {
+        setMode(null);
+        setText("");
+        setDraftSubmissionSeq(undefined);
+        setError(null);
+        setDraftNotice(
+          "Loaded the latest submission. Your earlier send-back draft was cleared — review this submission before deciding.",
+        );
+      }
+    }
+  }
+
+  const choices = choicesFor(overview.state);
+  const cancellable = showCancel && canCancel(overview.state);
+  const reviewBlocked = overview.state === "submitted" && !reviewReady;
+  const reviewBlockedTitle = reviewError
+    ? "Refresh failed — retry loading the latest submission"
+    : "Loading submission review…";
+  const refreshExplicit = onExplicitRefresh ?? onRefreshReview;
 
   useEffect(() => {
     if (mode && mode !== "cancel") field.current?.focus();
   }, [mode]);
 
+  const closeForm = () => {
+    setMode(null);
+    setText("");
+    setDraftSubmissionSeq(undefined);
+    setError(null);
+  };
+
+  const handleLoadLatest = async () => {
+    if (!refreshExplicit || refreshing || pending !== null) return;
+    const hadRejectDraft = mode === "reject";
+    setRefreshing(true);
+    setError(null);
+    setConflict(null);
+    setDraftNotice(null);
+    try {
+      const fresh = await refreshExplicit();
+      if (!fresh) {
+        // Refresh failed (or was superseded): keep any open Send Back draft intact and do not
+        // claim success; the parent renders `reviewError` with a Retry affordance.
+        return;
+      }
+      if (hadRejectDraft) {
+        setMode(null);
+        setText("");
+        setDraftSubmissionSeq(undefined);
+        setDraftNotice(
+          fresh.ticket.state !== "submitted"
+            ? `Loaded latest state (${stateWord(fresh.ticket.state)}). Your earlier send-back draft was cleared.`
+            : "Loaded the latest submission. Your earlier send-back draft was cleared — review this submission before deciding.",
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   const run = async (choice: Choice | "cancel") => {
-    if (pending) return;
+    if (pending || refreshing) return;
+    const reviewDecision = isReviewChoice(choice);
+    if (reviewDecision && reviewBlocked) return;
+    const submissionSeq =
+      choice === "reject"
+        ? (draftSubmissionSeq ?? expectedSubmissionSeq)
+        : choice === "accept"
+          ? expectedSubmissionSeq
+          : undefined;
+    const hadRejectDraft = choice === "reject";
+
     setPending(choice);
     setError(null);
+    setConflict(null);
+    setDraftNotice(null);
     try {
-      await act(overview.id, actionFor(choice, text));
+      await act(overview.id, actionFor(choice, text, submissionSeq));
       notify("good", `${DONE[choice]} ${overview.id}`);
       setMode(null);
       setText("");
+      setDraftSubmissionSeq(undefined);
+      if (reviewDecision) onActionSuccess?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (reviewDecision && isConflictError(err)) {
+        // Never auto-retry a stale review decision: refresh the coherent review snapshot,
+        // clear the stale draft, and ask the reviewer to inspect the latest submission first.
+        setMode(null);
+        setText("");
+        setDraftSubmissionSeq(undefined);
+        const fresh = onRefreshReview ? await onRefreshReview() : null;
+        setConflict(conflictMessage(overview.id, fresh, hadRejectDraft, err));
+      } else {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setPending(null);
     }
   };
 
   const pick = (choice: Choice) => {
+    if (pending || refreshing) return;
+    if (isReviewChoice(choice) && reviewBlocked) return;
     if (CHOICE_NEEDS_TEXT[choice]) {
       setMode(choice);
       setText("");
+      setDraftSubmissionSeq(choice === "reject" ? expectedSubmissionSeq : undefined);
       setError(null);
+      setConflict(null);
+      setDraftNotice(null);
     } else {
       void run(choice);
     }
   };
 
-  useEffect(() => {
+  // Update the keyboard handler in the same commit as the buttons. A passive effect
+  // leaves the previous submission or loading state active until after paint.
+  useLayoutEffect(() => {
     if (!keys || mode !== null) return;
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -123,19 +306,81 @@ export function TicketActions({
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const index = Number(e.key) - 1;
       if (Number.isInteger(index) && index >= 0 && index < choices.length) {
+        const choice = choices[index];
+        if (isReviewChoice(choice) && (reviewBlocked || refreshing)) return;
         e.preventDefault();
-        pick(choices[index]);
+        pick(choice);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  if (choices.length === 0 && !cancellable) return null;
+  const showStaleBanner = hasNewerSubmission;
+  const showMovedBanner = !showStaleBanner && movedOutOfReview && !conflict;
+  const hasFeedback = Boolean(showStaleBanner || showMovedBanner || draftNotice || conflict || error);
+
+  const staleAndNotices = (
+    <>
+      {showStaleBanner && (
+        <div className="actions__stale" role="status" data-testid="review-stale-banner">
+          <p className="actions__stale-text">
+            {mode === "reject"
+              ? "A newer submission arrived for this ticket. Loading it will clear your draft for the previous submission."
+              : "A newer submission arrived for this ticket. Review it before accepting or sending back."}
+          </p>
+          {refreshExplicit && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void handleLoadLatest()}
+              disabled={refreshing || pending !== null}
+            >
+              {refreshing ? "Loading…" : "Load latest submission"}
+            </button>
+          )}
+        </div>
+      )}
+      {showMovedBanner && (
+        <div className="actions__stale" role="status" data-testid="review-moved-banner">
+          <p className="actions__stale-text">
+            {overview.id} is now {liveState ? stateWord(liveState) : "no longer awaiting review"}. Refresh to see its latest state.
+          </p>
+          {refreshExplicit && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void handleLoadLatest()}
+              disabled={refreshing || pending !== null}
+            >
+              {refreshing ? "Refreshing…" : "Refresh review"}
+            </button>
+          )}
+        </div>
+      )}
+      {draftNotice && (
+        <p className="actions__notice" role="status" data-testid="review-draft-cleared">
+          {draftNotice}
+        </p>
+      )}
+    </>
+  );
+
+  const alerts = (
+    <>
+      {conflict && (
+        <p className="actions__error" role="alert" data-testid="review-conflict">
+          {conflict}
+        </p>
+      )}
+      {error && <ActionError message={error} />}
+    </>
+  );
 
   if (mode === "cancel") {
     return (
       <div className="actions actions--confirm" role="group" aria-label="Confirm cancel">
+        {staleAndNotices}
         <p className="actions__question">
           Cancel <strong>{overview.id}</strong>? Any attempt in progress stops, and the ticket moves
           to Completed as stopped.
@@ -148,14 +393,19 @@ export function TicketActions({
           aria-label="Reason for cancelling"
         />
         <div className="actions__row">
-          <button type="button" className="btn btn--danger" onClick={() => void run("cancel")} disabled={pending !== null}>
+          <button
+            type="button"
+            className="btn btn--danger"
+            onClick={() => void run("cancel")}
+            disabled={pending !== null}
+          >
             {pending === "cancel" ? "Cancelling…" : `Cancel ${overview.id}`}
           </button>
-          <button type="button" className="btn btn--ghost" onClick={() => setMode(null)} disabled={pending !== null}>
+          <button type="button" className="btn btn--ghost" onClick={closeForm} disabled={pending !== null}>
             Keep it
           </button>
         </div>
-        {error && <ActionError message={error} />}
+        {alerts}
       </div>
     );
   }
@@ -163,14 +413,16 @@ export function TicketActions({
   if (mode && PROMPT[mode]) {
     const prompt = PROMPT[mode]!;
     const empty = text.trim().length === 0;
+    const submitBlocked = mode === "reject" && reviewBlocked;
     return (
       <form
         className="actions actions--prompt"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!empty) void run(mode);
+          if (!empty && !submitBlocked) void run(mode);
         }}
       >
+        {staleAndNotices}
         <label className="actions__label" htmlFor={`prompt-${overview.id}`}>
           {prompt.label}
         </label>
@@ -183,70 +435,86 @@ export function TicketActions({
           placeholder={prompt.placeholder}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !empty) {
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !empty && !submitBlocked) {
               e.preventDefault();
               void run(mode);
             }
-            if (e.key === "Escape") setMode(null);
+            if (e.key === "Escape" && pending === null && !refreshing) closeForm();
           }}
         />
         <div className="actions__row">
           <button
             type="submit"
             className={mode === "reject" ? "btn btn--danger" : "btn btn--primary"}
-            disabled={empty || pending !== null}
-            title={empty ? "Say what should change first" : undefined}
+            disabled={empty || pending !== null || refreshing || submitBlocked}
+            title={submitBlocked ? reviewBlockedTitle : empty ? "Say what should change first" : undefined}
           >
             {pending === mode ? "Sending…" : prompt.send}
           </button>
-          <button type="button" className="btn btn--ghost" onClick={() => setMode(null)} disabled={pending !== null}>
+          <button
+            type="button"
+            className="btn btn--ghost"
+            onClick={closeForm}
+            disabled={pending !== null || refreshing}
+          >
             Back
           </button>
           <span className="actions__hint">
             <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>Enter</kbd> sends
           </span>
         </div>
-        {error && <ActionError message={error} />}
+        {alerts}
       </form>
     );
   }
 
+  if (choices.length === 0 && !cancellable && !hasFeedback) return null;
+
   return (
     <div className={`actions${compact ? " actions--compact" : ""}`}>
-      <div className="actions__row">
-        {choices.map((choice, i) => (
-          <button
-            key={choice}
-            type="button"
-            className={
-              i === 0 ? "btn btn--primary" : choice === "reject" ? "btn btn--danger-quiet" : "btn"
-            }
-            onClick={() => pick(choice)}
-            disabled={pending !== null}
-            data-testid={`action-${choice}`}
-          >
-            {keys && <kbd className="btn__key">{i + 1}</kbd>}
-            {pending === choice ? `${CHOICE_LABEL[choice]}…` : CHOICE_LABEL[choice]}
-            {CHOICE_NEEDS_TEXT[choice] && "…"}
-          </button>
-        ))}
-        {cancellable && (
-          <button
-            type="button"
-            className="btn btn--ghost btn--push"
-            onClick={() => {
-              setMode("cancel");
-              setText("");
-              setError(null);
-            }}
-            disabled={pending !== null}
-            data-testid="action-cancel"
-          >
-            Cancel ticket…
-          </button>
-        )}
-      </div>
-      {error && <ActionError message={error} />}
+      {staleAndNotices}
+      {(choices.length > 0 || cancellable) && (
+        <div className="actions__row">
+          {choices.map((choice, i) => {
+            const disabled =
+              pending !== null || refreshing || (isReviewChoice(choice) && reviewBlocked);
+            return (
+              <button
+                key={choice}
+                type="button"
+                className={
+                  i === 0 ? "btn btn--primary" : choice === "reject" ? "btn btn--danger-quiet" : "btn"
+                }
+                onClick={() => pick(choice)}
+                disabled={disabled}
+                title={isReviewChoice(choice) && reviewBlocked ? reviewBlockedTitle : undefined}
+                data-testid={`action-${choice}`}
+              >
+                {keys && <kbd className="btn__key">{i + 1}</kbd>}
+                {pending === choice ? `${CHOICE_LABEL[choice]}…` : CHOICE_LABEL[choice]}
+                {CHOICE_NEEDS_TEXT[choice] && "…"}
+              </button>
+            );
+          })}
+          {cancellable && (
+            <button
+              type="button"
+              className="btn btn--ghost btn--push"
+              onClick={() => {
+                setMode("cancel");
+                setText("");
+                setDraftSubmissionSeq(undefined);
+                setError(null);
+              }}
+              disabled={pending !== null}
+              data-testid="action-cancel"
+            >
+              Cancel ticket…
+            </button>
+          )}
+        </div>
+      )}
+      {alerts}
     </div>
   );
 }

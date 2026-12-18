@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
@@ -18,23 +19,53 @@ const WEB_PREFIX: &str = "/app";
 /// How often `tm serve`'s workers look for ready tickets.
 const WORKER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Maximum time `tm serve` waits for open HTTP/SSE streams, the broadcast poller, and background
+/// workers to drain cleanly after the first shutdown signal before aborting remaining tasks.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Brief ceiling when waiting for an already-aborted async task to drop its state handles before
+/// `AppState` is dropped on exit.
+const ABORT_SETTLE_GRACE: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Run `tm serve`: bind `tm-server`'s axum router to `args.addr` (default: loopback, ephemeral
 /// port), serve the web client at `/app/` when it's built, work tickets in the background unless
-/// `--no-workers`, print the URL, and shut down cleanly on ctrl-c.
+/// `--no-workers`, print the URL, and shut down cleanly within a bounded grace period on
+/// `SIGTERM` or `SIGINT`.
 pub async fn serve(
     args: &ServeArgs,
     project: Arc<Project>,
     renderer: &Renderer,
 ) -> tm_types::Result<()> {
     let bind_addr = parse_bind_addr(args.addr.as_deref())?;
+    let configured_token = match &args.token_file {
+        Some(path) => Some(read_token_file(path)?),
+        None => None,
+    };
 
-    // Started before the config is built so `/health` and `/state` report whether workers are
-    // actually running, not just whether `--no-workers` was left off.
-    let workers = if args.no_workers {
+    // Install OS signal handlers eagerly before binding the listener or printing the ready
+    // banner so a `SIGTERM`/`SIGINT` arriving immediately after startup is never lost to a
+    // registration race.
+    let mut signals = ShutdownSignals::install()?;
+
+    // Bind the TCP listener FIRST — before opening `AppState`, preparing/starting background
+    // workers, spawning the broadcast poller, or writing `serve.token`. A bind failure (such as
+    // `EADDRINUSE` when another `tm serve` is already running on the port) therefore exits
+    // cleanly without touching the live server's token file or acquiring any ticket leases.
+    let listener = TcpListener::bind(bind_addr).await?;
+    let resolved_addr = listener.local_addr()?;
+    let base = format!("http://{resolved_addr}");
+
+    // Prepare (but do not start) the headless worker runner before building `ServerConfig` so
+    // `/health` and `/state` report accurate worker availability while ensuring no tick runs
+    // until `AppState`, `serve.token`, the poller, and the HTTP task are all ready.
+    let prepared_workers = if args.no_workers {
         None
     } else {
-        match crate::sched::spawn_background_runner(Arc::clone(&project), WORKER_INTERVAL) {
-            Ok(handle) => Some(handle),
+        match crate::sched::prepare_headless_background_runner(
+            Arc::clone(&project),
+            WORKER_INTERVAL,
+        ) {
+            Ok(prepared) => Some(prepared),
             Err(e) => {
                 renderer.note(&format!(
                     "Couldn't start working tickets: {e}. You can still create and review them."
@@ -44,10 +75,6 @@ pub async fn serve(
         }
     };
 
-    let configured_token = match &args.token_file {
-        Some(path) => Some(read_token_file(path)?),
-        None => None,
-    };
     let config = tm_server::state::ServerConfig {
         project_root: project.root.clone(),
         state_dir: project.state_dir.clone(),
@@ -57,7 +84,7 @@ pub async fn serve(
         broadcast_poll_interval: std::time::Duration::from_millis(100),
         sse_replay_page_size: 100,
         sse_keep_alive: std::time::Duration::from_secs(15),
-        workers: workers.is_some(),
+        workers: prepared_workers.is_some(),
     };
 
     let state = Arc::new(tm_server::state::AppState::open(
@@ -66,13 +93,14 @@ pub async fn serve(
         project.ids.clone(),
     )?);
 
-    let _poller = state.spawn_broadcast_poller();
-
-    // Every request needs the operator bearer token, loopback included. It lives in a 0600 file
-    // under the state dir (never printed) so the `tm` tooling and the user can read it, and the
-    // browser gets it in a URL fragment, which is never sent over the wire.
+    // Every request needs the operator bearer token, loopback included. It lives in an atomically
+    // written 0600 file under the state dir (never printed) so the `tm` tooling and the user can
+    // read it, and is cleaned up on shutdown only if it still holds this server's token.
     let token_path = project.state_dir.join(TOKEN_FILE);
-    write_token_file(&token_path, state.credentials.operator_token())?;
+    let mut token_guard = TokenFileGuard::create(
+        token_path.clone(),
+        state.credentials.operator_token().to_string(),
+    )?;
 
     let web_dir = find_web_client_dir(args.web_dir.as_deref());
     let router = compose_app(
@@ -81,9 +109,18 @@ pub async fn serve(
         web_dir.as_deref(),
     );
 
-    let listener = TcpListener::bind(bind_addr).await?;
-    let resolved_addr = listener.local_addr()?;
-    let base = format!("http://{resolved_addr}");
+    let mut poller = state.spawn_broadcast_poller();
+
+    let (http_shutdown_tx, http_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut http_handle = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = http_shutdown_rx.await;
+            })
+            .await
+    });
+
+    let workers = prepared_workers.map(crate::sched::PreparedBackgroundRunner::start);
 
     if !renderer.is_quiet() {
         renderer.note(&format!("Serving the API at {base}"));
@@ -124,14 +161,55 @@ pub async fn serve(
         }
     }
 
-    let served = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
-    if let Some(workers) = workers {
-        workers.abort();
-    }
-    served?;
-    Ok(())
+    let served = tokio::select! {
+        sig = signals.recv() => {
+            if !renderer.is_quiet() {
+                renderer.note(&format!("Received {sig}; shutting down..."));
+            }
+
+            // Signal all three subsystems simultaneously so open SSE streams, pending approvals,
+            // the broadcast poller, and the worker loop unwind in parallel.
+            state.signal_shutdown();
+            if let Some(workers) = workers.as_ref() {
+                workers.begin_shutdown();
+            }
+            let _ = http_shutdown_tx.send(());
+
+            drain_subsystems(
+                &mut http_handle,
+                &mut poller,
+                workers,
+                signals.recv(),
+                SHUTDOWN_GRACE,
+                renderer,
+            )
+            .await
+        }
+        res = &mut http_handle => {
+            // The HTTP server stopped before any shutdown signal arrived: tear down the
+            // remaining background subsystems cleanly before propagating the outcome.
+            state.signal_shutdown();
+            if let Some(workers) = workers.as_ref() {
+                workers.begin_shutdown();
+            }
+            drain_background_subsystems(&mut poller, workers, SHUTDOWN_GRACE).await;
+            match res {
+                Ok(io_res) => io_res.map_err(tm_types::TmError::from),
+                Err(err) => Err(tm_types::TmError::Io(format!(
+                    "HTTP server task failed: {err}"
+                ))),
+            }
+        }
+    };
+
+    // Remove our owned `serve.token` (only if untouched by a newer server) and explicitly release
+    // `EventHub` and SQLite handles before returning `Ok(())` so any remaining SSE bridge threads
+    // wake and close cleanly prior to process exit.
+    token_guard.cleanup();
+    drop(token_guard);
+    drop(state);
+    drop(project);
+    served
 }
 
 /// The API router plus, when a web client build exists, `/app/` and a `/` redirect to it. The
@@ -178,19 +256,126 @@ pub(crate) fn read_token_file(path: &Path) -> tm_types::Result<String> {
 /// File (under the project state dir) holding the operator bearer token of the running server.
 const TOKEN_FILE: &str = "serve.token";
 
-/// Write `token` to `path` readable only by the current user, replacing any stale file.
+/// Monotonic counter for unique sibling temp filenames in [`write_token_file`].
+static TOKEN_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically write `token` to `path` readable only by the current user (`0o600` on Unix),
+/// replacing any stale file via sibling temp file + `sync_all` + `rename`.
 pub(crate) fn write_token_file(path: &Path, token: &str) -> std::io::Result<()> {
     use std::io::Write;
-    let _ = std::fs::remove_file(path);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+
+    let mut tmp_path = None;
+    let mut file = None;
+    for _ in 0..16 {
+        let seq = TOKEN_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{TOKEN_FILE}.tmp.{pid}.{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(opened) => {
+                tmp_path = Some(candidate);
+                file = Some(opened);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     }
-    let mut file = opts.open(path)?;
-    file.write_all(token.as_bytes())
+
+    let (Some(tmp_path), Some(mut file)) = (tmp_path, file) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "could not allocate temporary token file in {}",
+                parent.display()
+            ),
+        ));
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(token.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+/// RAII guard for `<state_dir>/serve.token`.
+///
+/// Removes `path` on explicit [`Self::cleanup`] or [`Drop`] ONLY if its trimmed contents still
+/// equal `token`, ensuring a shutting-down server never deletes a newer server's token file.
+struct TokenFileGuard {
+    path: PathBuf,
+    token: String,
+    cleaned: bool,
+}
+
+impl TokenFileGuard {
+    fn create(path: PathBuf, token: String) -> std::io::Result<Self> {
+        write_token_file(&path, &token)?;
+        Ok(TokenFileGuard {
+            path,
+            token,
+            cleaned: false,
+        })
+    }
+
+    fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        match std::fs::read_to_string(&self.path) {
+            Ok(on_disk) if on_disk.trim() == self.token => {
+                if let Err(err) = std::fs::remove_file(&self.path) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(
+                            path = %self.path.display(),
+                            error = %err,
+                            "failed to remove owned serve.token on shutdown"
+                        );
+                    }
+                }
+            }
+            Ok(_) => {
+                tracing::debug!(
+                    path = %self.path.display(),
+                    "leaving serve.token untouched because it now holds a different token"
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "could not inspect serve.token before cleanup"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for TokenFileGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
 }
 
 /// Open `url` with the platform's opener.
@@ -273,10 +458,212 @@ fn web_client_dir_from(
         .find(|dir| dir.join("index.html").is_file())
 }
 
-/// Wait for ctrl-c signal. Ignores errors installing the handler; graceful shutdown fails
-/// silently if signal handling isn't available (e.g., on platforms without signals).
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+/// Eagerly installed OS shutdown signals (`SIGTERM` + `SIGINT` on Unix, `ctrl_c` elsewhere).
+struct ShutdownSignals {
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    #[cfg(unix)]
+    fn install() -> tm_types::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        let sigterm = signal(SignalKind::terminate())
+            .map_err(|e| tm_types::TmError::Io(format!("installing SIGTERM handler: {e}")))?;
+        let sigint = signal(SignalKind::interrupt())
+            .map_err(|e| tm_types::TmError::Io(format!("installing SIGINT handler: {e}")))?;
+        Ok(ShutdownSignals { sigterm, sigint })
+    }
+
+    #[cfg(not(unix))]
+    fn install() -> tm_types::Result<Self> {
+        Ok(ShutdownSignals {})
+    }
+
+    #[cfg(unix)]
+    async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.sigterm.recv() => "SIGTERM",
+            _ = self.sigint.recv() => "SIGINT",
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn recv(&mut self) -> &'static str {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
+    }
+}
+
+/// Wait in parallel for the HTTP server, broadcast poller, and optional background worker runner
+/// to drain within `grace`, racing against `second_signal` for immediate abort.
+async fn drain_subsystems<F>(
+    http_handle: &mut tokio::task::JoinHandle<std::io::Result<()>>,
+    poller: &mut tokio::task::JoinHandle<()>,
+    mut workers: Option<crate::sched::BackgroundRunner>,
+    second_signal: F,
+    grace: std::time::Duration,
+    renderer: &Renderer,
+) -> tm_types::Result<()>
+where
+    F: std::future::Future<Output = &'static str>,
+{
+    let mut http_result: Option<tm_types::Result<()>> = None;
+    let mut http_done = false;
+    let mut poller_done = false;
+    let mut workers_done = workers.is_none();
+
+    let mut forced_by_signal = false;
+    let mut timed_out = false;
+
+    {
+        let mut workers_fut = std::pin::pin!(async {
+            if let Some(runner) = workers.as_mut() {
+                let _ = runner.wait_until_stopped().await;
+            }
+        });
+        let grace_timer = tokio::time::sleep(grace);
+        tokio::pin!(grace_timer);
+        tokio::pin!(second_signal);
+
+        while !(http_done && poller_done && workers_done) {
+            tokio::select! {
+                biased;
+                _ = &mut second_signal => {
+                    forced_by_signal = true;
+                    break;
+                }
+                res = &mut *http_handle, if !http_done => {
+                    http_done = true;
+                    match res {
+                        Ok(Ok(())) => http_result = Some(Ok(())),
+                        Ok(Err(err)) => http_result = Some(Err(err.into())),
+                        Err(err) if err.is_cancelled() => {}
+                        Err(err) => {
+                            http_result = Some(Err(tm_types::TmError::Io(format!(
+                                "HTTP server task panicked: {err}"
+                            ))));
+                        }
+                    }
+                }
+                _ = &mut *poller, if !poller_done => {
+                    poller_done = true;
+                }
+                _ = &mut workers_fut, if !workers_done => {
+                    workers_done = true;
+                }
+                _ = &mut grace_timer => {
+                    timed_out = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if forced_by_signal {
+        if !renderer.is_quiet() {
+            renderer.note("Received second signal; exiting immediately.");
+        }
+        tokio::join!(
+            abort_if_pending(http_handle, http_done),
+            abort_if_pending(poller, poller_done),
+            abort_workers_if_pending(workers, workers_done),
+        );
+        return Ok(());
+    }
+
+    if timed_out {
+        let mut stuck = Vec::new();
+        if !http_done {
+            stuck.push("HTTP server");
+        }
+        if !poller_done {
+            stuck.push("event poller");
+        }
+        if !workers_done {
+            stuck.push("background workers");
+        }
+        tracing::warn!(
+            remaining = %stuck.join(", "),
+            "shutdown grace period elapsed; aborting remaining server tasks"
+        );
+        if !renderer.is_quiet() {
+            renderer.note(&format!(
+                "Shutdown grace period elapsed ({}); aborting remaining tasks.",
+                stuck.join(", ")
+            ));
+        }
+        tokio::join!(
+            abort_if_pending(http_handle, http_done),
+            abort_if_pending(poller, poller_done),
+            abort_workers_if_pending(workers, workers_done),
+        );
+        return http_result.unwrap_or(Ok(()));
+    }
+
+    http_result.unwrap_or(Ok(()))
+}
+
+/// Wait in parallel for the broadcast poller and optional background worker runner to drain
+/// within one shared `grace` period, concurrently aborting and briefly settling any remaining
+/// task if `grace` elapses.
+async fn drain_background_subsystems(
+    poller: &mut tokio::task::JoinHandle<()>,
+    mut workers: Option<crate::sched::BackgroundRunner>,
+    grace: std::time::Duration,
+) {
+    let mut poller_done = false;
+    let mut workers_done = workers.is_none();
+
+    let timed_out = {
+        let mut workers_fut = std::pin::pin!(async {
+            if let Some(runner) = workers.as_mut() {
+                let _ = runner.wait_until_stopped().await;
+            }
+        });
+        tokio::time::timeout(grace, async {
+            while !(poller_done && workers_done) {
+                tokio::select! {
+                    _ = &mut *poller, if !poller_done => {
+                        poller_done = true;
+                    }
+                    _ = &mut workers_fut, if !workers_done => {
+                        workers_done = true;
+                    }
+                }
+            }
+        })
+        .await
+        .is_err()
+    };
+
+    if timed_out {
+        tokio::join!(
+            abort_if_pending(poller, poller_done),
+            abort_workers_if_pending(workers, workers_done),
+        );
+    }
+}
+
+/// Abort a task if it has not yet finished, waiting briefly so it can drop its owned state
+/// handles cleanly before `AppState` is dropped.
+async fn abort_if_pending<T>(handle: &mut tokio::task::JoinHandle<T>, done: bool) {
+    if !done {
+        handle.abort();
+        let _ = tokio::time::timeout(ABORT_SETTLE_GRACE, handle).await;
+    }
+}
+
+/// Abort and briefly settle the background worker runner if it has not yet finished.
+async fn abort_workers_if_pending(workers: Option<crate::sched::BackgroundRunner>, done: bool) {
+    if done {
+        return;
+    }
+    if let Some(runner) = workers {
+        runner.abort_and_settle(ABORT_SETTLE_GRACE).await;
+    }
 }
 
 #[cfg(test)]
@@ -436,5 +823,188 @@ mod tests {
         // No grandparent to walk up to: stays None rather than panicking.
         assert_eq!(installed_web_dir(Path::new("tm")), None);
         assert_eq!(installed_web_dir(Path::new("/tm")), None);
+    }
+
+    #[tokio::test]
+    async fn drain_subsystems_completes_cleanly_within_grace() {
+        let mut http = tokio::spawn(async { Ok(()) });
+        let mut poller = tokio::spawn(async {});
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let worker_handle = tokio::spawn(async move {
+            let _ = rx.wait_for(|&stopped| stopped).await;
+        });
+        let workers = crate::sched::BackgroundRunner::from_test_parts(tx, worker_handle);
+        workers.begin_shutdown();
+        let renderer = Renderer::new(false, true, true, false);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            drain_subsystems(
+                &mut http,
+                &mut poller,
+                Some(workers),
+                std::future::pending::<&'static str>(),
+                std::time::Duration::from_secs(2),
+                &renderer,
+            ),
+        )
+        .await
+        .expect("clean drain should complete well within 1s");
+        assert!(result.is_ok(), "clean drain should succeed: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn drain_subsystems_aborts_immediately_on_second_signal() {
+        let mut http = tokio::spawn(async { std::future::pending::<std::io::Result<()>>().await });
+        let mut poller = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        let worker_handle = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let workers = crate::sched::BackgroundRunner::from_test_parts(tx, worker_handle);
+        let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<&'static str>();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = sig_tx.send("SIGTERM");
+        });
+        let renderer = Renderer::new(false, true, true, false);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            drain_subsystems(
+                &mut http,
+                &mut poller,
+                Some(workers),
+                async move { sig_rx.await.unwrap_or("SIGTERM") },
+                std::time::Duration::from_secs(5),
+                &renderer,
+            ),
+        )
+        .await
+        .expect("second signal should abort well before grace deadline");
+        assert!(result.is_ok(), "second-signal abort should return Ok");
+        assert!(http.is_finished(), "HTTP task should be aborted");
+        assert!(poller.is_finished(), "poller task should be aborted");
+    }
+
+    #[tokio::test]
+    async fn drain_subsystems_aborts_remaining_tasks_when_grace_elapses() {
+        let mut http = tokio::spawn(async { std::future::pending::<std::io::Result<()>>().await });
+        let mut poller = tokio::spawn(async {});
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        let worker_handle = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let workers = crate::sched::BackgroundRunner::from_test_parts(tx, worker_handle);
+        let renderer = Renderer::new(false, true, true, false);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            drain_subsystems(
+                &mut http,
+                &mut poller,
+                Some(workers),
+                std::future::pending::<&'static str>(),
+                std::time::Duration::from_millis(60),
+                &renderer,
+            ),
+        )
+        .await
+        .expect("grace timeout should stay bounded within 1s");
+        assert!(
+            result.is_ok(),
+            "grace timeout should abort cleanly and return Ok"
+        );
+        assert!(http.is_finished(), "stuck HTTP task should be aborted");
+        assert!(poller.is_finished(), "poller task should have finished");
+    }
+
+    #[tokio::test]
+    async fn drain_background_subsystems_bounds_poller_and_workers_under_one_grace() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MarkDropped(Arc<AtomicBool>);
+        impl Drop for MarkDropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let poller_dropped = Arc::new(AtomicBool::new(false));
+        let worker_dropped = Arc::new(AtomicBool::new(false));
+
+        let poller_guard = MarkDropped(Arc::clone(&poller_dropped));
+        let mut poller = tokio::spawn(async move {
+            let _guard = poller_guard;
+            std::future::pending::<()>().await;
+        });
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let worker_guard = MarkDropped(Arc::clone(&worker_dropped));
+        let worker_handle = tokio::spawn(async move {
+            let _guard = worker_guard;
+            std::future::pending::<()>().await;
+        });
+        let workers = crate::sched::BackgroundRunner::from_test_parts(tx, worker_handle);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            drain_background_subsystems(
+                &mut poller,
+                Some(workers),
+                std::time::Duration::from_millis(60),
+            ),
+        )
+        .await
+        .expect("unexpected-HTTP-exit teardown should stay bounded under one grace period");
+
+        assert!(
+            *rx.borrow(),
+            "background worker runner should receive shutdown signal"
+        );
+        assert!(poller.is_finished(), "stuck poller task should be aborted");
+        assert!(
+            poller_dropped.load(Ordering::SeqCst),
+            "stuck poller task should settle and drop its state"
+        );
+        assert!(
+            worker_dropped.load(Ordering::SeqCst),
+            "stuck worker task should settle and drop its state"
+        );
+    }
+
+    #[test]
+    fn token_file_guard_removes_owned_token_and_preserves_replaced_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("serve.token");
+
+        {
+            let _guard = TokenFileGuard::create(path.clone(), "token-owned-123456".to_string())
+                .expect("create owned token");
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("read owned token"),
+                "token-owned-123456"
+            );
+        }
+        assert!(
+            !path.exists(),
+            "dropping TokenFileGuard must remove the token file it still owns"
+        );
+
+        {
+            let _guard = TokenFileGuard::create(path.clone(), "token-older-123456".to_string())
+                .expect("create older token");
+            write_token_file(&path, "token-newer-654321").expect("replace token");
+        }
+        assert!(
+            path.exists(),
+            "dropping TokenFileGuard must NOT remove a token file overwritten by a newer server"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read newer token"),
+            "token-newer-654321"
+        );
     }
 }

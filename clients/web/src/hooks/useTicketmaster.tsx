@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import {
-  describeError,
+  ActionRequestError,
   TicketmasterClient,
   type DispatchResult,
   type TicketAction,
@@ -162,7 +162,7 @@ export function TicketmasterProvider({
         // separate speculative local state to drift from it.
         await client.act(ticket, action);
       } catch (err) {
-        throw new Error(describeError(err));
+        throw new ActionRequestError(err);
       }
     },
     [client],
@@ -173,7 +173,7 @@ export function TicketmasterProvider({
       try {
         return await client.dispatch(objective);
       } catch (err) {
-        throw new Error(describeError(err));
+        throw new ActionRequestError(err);
       }
     },
     [client],

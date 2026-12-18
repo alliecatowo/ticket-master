@@ -72,6 +72,9 @@ pub enum RuntimeError {
     /// A terminal control operation (raw mode, alternate screen, drawing, ...) failed.
     #[error("terminal I/O failed: {0}")]
     Io(#[from] io::Error),
+    /// A suspend ended, but we could not re-enter the terminal for the next frame.
+    #[error("could not resume the terminal after Ctrl+Z: {0}")]
+    Resume(#[source] io::Error),
     /// The application-message channel closed while the runtime was still expecting messages —
     /// every `MessageSender` clone was dropped without the runtime shutting down first.
     #[error("the application message channel closed unexpectedly")]
@@ -146,6 +149,20 @@ fn setup_terminal(want_mouse: bool) -> io::Result<bool> {
     } else {
         false
     };
+    Ok(mouse_enabled)
+}
+
+/// Restore the fullscreen viewport only after the terminal has been re-entered.
+/// A setup error must exit the event loop before it tries to draw on the shell's screen.
+fn resume_terminal(
+    terminal: &mut Terminal<CrosstermBackend<impl Write>>,
+    setup: io::Result<bool>,
+) -> Result<bool, RuntimeError> {
+    let mouse_enabled = setup.map_err(RuntimeError::Resume)?;
+    // Terminal::clear queries the cursor via stdin, racing EventStream's reader.
+    // Fullscreen resize uses the current dimensions and invalidates the back buffer
+    // without a cursor query, even if the window size stayed the same.
+    terminal.resize(terminal.size()?.into())?;
     Ok(mouse_enabled)
 }
 
@@ -354,10 +371,14 @@ impl Runtime {
                     break;
                 }
 
-                // Resumed from a suspend: the alt-screen contents are undefined now, so drop
-                // ratatui's diff buffer and repaint everything from scratch.
+                // SIGCONT requests a resume. Keep setup and redraw in the same task so
+                // setup failures propagate to the caller and Drop restores the terminal.
                 _ = self.resume.notified() => {
-                    self.terminal.clear()?;
+                    self.mouse_enabled = resume_terminal(
+                        &mut self.terminal,
+                        setup_terminal(self.mouse_enabled),
+                    )?;
+                    self.caps.mouse = self.mouse_enabled;
                     needs_redraw = true;
                 }
 
@@ -546,9 +567,20 @@ fn send_signal_to_self(signal: i32) -> io::Result<()> {
     Ok(())
 }
 
+/// A rejected stop leaves the process running with the shell's terminal modes.
+/// No SIGCONT will arrive, so request the same re-entry the event loop uses on resume.
+#[cfg(unix)]
+fn request_stop(resume: &Notify, stop: impl FnOnce() -> io::Result<()>) {
+    if let Err(err) = stop() {
+        // A closed stderr must not prevent recovery.
+        let _ = writeln!(io::stderr(), "tm: couldn't suspend (Ctrl+Z): {err}");
+        resume.notify_one();
+    }
+}
+
 /// Install handlers for `SIGTERM`, `SIGHUP`, `SIGTSTP`, and `SIGCONT`, notifying `shutdown` when
 /// a termination signal (`SIGTERM`/`SIGHUP`) requests the event loop stop, and `resume` when the
-/// terminal has been re-entered after a suspend.
+/// event loop must re-enter the terminal after a suspend.
 ///
 /// Runs as its own long-lived task (spawned by `Runtime::start`) for the lifetime of the
 /// process, independent of whether `Runtime::run`'s event loop is currently polling anything —
@@ -590,14 +622,9 @@ pub async fn install_signal_handlers(
                 // rather than a re-raised SIGTSTP. The kernel always raises a real SIGCONT on
                 // resume, which the `sigcont` branch below picks up to redraw; there is
                 // deliberately no redraw/setup logic here to avoid doing it twice.
-                if let Err(err) = send_signal_to_self(SIGSTOP) {
-                    eprintln!("tm: couldn't suspend (Ctrl+Z): {err}");
-                }
+                request_stop(&resume, || send_signal_to_self(SIGSTOP));
             }
             _ = sigcont.recv() => {
-                if let Err(err) = setup_terminal(mouse_enabled) {
-                    eprintln!("tm: couldn't resume the terminal after Ctrl+Z: {err}");
-                }
                 // Same `notify_one` reasoning as `shutdown` above: `resume`'s listener is also
                 // rebuilt every loop iteration.
                 resume.notify_one();
@@ -690,6 +717,30 @@ mod tests {
             .expect("a real SIGHUP must wake `shutdown.notified()` within the timeout");
     }
 
+    #[test]
+    fn failed_resume_propagates_the_setup_error_before_redraw() {
+        use ratatui::{layout::Rect, TerminalOptions, Viewport};
+
+        // No controlling terminal required. A failed setup must short-circuit even
+        // the subsequent size query, which would otherwise mask the original error.
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(Vec::new()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .expect("fixed viewport does not query the tty");
+        let setup = Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "enter alternate screen",
+        ));
+        let error = resume_terminal(&mut terminal, setup).expect_err("resume must fail");
+        assert!(
+            matches!(error, RuntimeError::Resume(ref inner) if inner.kind() == io::ErrorKind::BrokenPipe)
+        );
+        assert!(error.to_string().contains("enter alternate screen"));
+    }
+
     #[tokio::test]
     async fn sigcont_notifies_resume_via_a_real_signal() {
         let shutdown = Arc::new(Notify::new());
@@ -708,6 +759,41 @@ mod tests {
         timeout(StdDuration::from_secs(5), resume.notified())
             .await
             .expect("a real SIGCONT must wake `resume.notified()` within the timeout");
+    }
+
+    /// Simulated failure (injected, not a real kernel refusal): when the stop cannot be
+    /// delivered, nothing will ever send `SIGCONT`, so the handler must itself ask the event loop
+    /// to re-enter the terminal. `timeout(ZERO, ..)` polls the stored permit once, so there is no
+    /// waiting and no sleep.
+    #[tokio::test]
+    async fn failed_stop_requests_terminal_reentry() {
+        let resume = Notify::new();
+        let mut calls = 0;
+        request_stop(&resume, || {
+            calls += 1;
+            Err(io::Error::other("injected: kill is unavailable"))
+        });
+        assert_eq!(calls, 1, "the stop is attempted exactly once");
+        timeout(StdDuration::ZERO, resume.notified())
+            .await
+            .expect("a failed stop must request re-entry, since no SIGCONT will follow");
+    }
+
+    /// A stop that is delivered must not also request a redraw: the kernel's real `SIGCONT`
+    /// does that once the user resumes, and doing it here would repaint a stopped shell.
+    #[tokio::test]
+    async fn delivered_stop_leaves_re_entry_to_sigcont() {
+        let resume = Notify::new();
+        let mut calls = 0;
+        request_stop(&resume, || {
+            calls += 1;
+            Ok(())
+        });
+        assert_eq!(calls, 1, "the stop is attempted exactly once");
+        assert!(
+            timeout(StdDuration::ZERO, resume.notified()).await.is_err(),
+            "only SIGCONT may request re-entry after a delivered stop"
+        );
     }
 
     /// The env var this test binary re-execs itself with to switch a single test function from
@@ -819,7 +905,8 @@ mod tests {
             ));
             tokio::task::yield_now().await;
 
-            println!("{CHILD_READY_LINE}");
+            // Serial libtest prints its test label without a newline. Keep the marker distinct.
+            println!("\n{CHILD_READY_LINE}");
             io::stdout().flush().ok();
 
             shutdown.notified().await;

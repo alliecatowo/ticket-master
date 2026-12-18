@@ -917,6 +917,40 @@ kbd {
   font-size: 0.88rem;
 }
 
+.actions__error--banner {
+  margin: 0.45rem 0 0.6rem;
+}
+
+.actions__stale,
+.actions__notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin: 0 0 0.6rem;
+  padding: 0.5rem 0.7rem;
+  border-radius: 7px;
+  font-size: 0.88rem;
+}
+
+.actions__stale {
+  background: var(--needs-soft);
+  border: 1px solid color-mix(in srgb, var(--needs) 35%, transparent);
+  color: var(--text);
+}
+
+.actions__notice {
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  color: var(--text);
+}
+
+.actions__stale-text {
+  margin: 0;
+  flex: 1 1 16rem;
+}
+
 .detail__grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 18rem;

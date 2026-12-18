@@ -220,6 +220,12 @@ export interface ScopedBudget {
   budget: Budget;
 }
 
+/** A coherent ticket and current submission from `GET /tickets/{id}/review`. */
+export interface TicketReview {
+  ticket: Ticket;
+  submission: { seq: number; summary: string; evidence: Evidence[] } | null;
+}
+
 /** `GET /state`'s response body. */
 export interface ProjectState {
   head: number;
@@ -337,7 +343,7 @@ export interface EventPayloadMap {
   "ticket.lease_expired": { ticket: TicketId; lease: LeaseId };
   "ticket.lease_released": { ticket: TicketId; lease: LeaseId };
   "ticket.delegated": { parent: TicketId; child: TicketId; delegate: ParticipantId };
-  "ticket.submitted": { ticket: TicketId; summary: string };
+  "ticket.submitted": { ticket: TicketId; summary: string; evidence?: ArtifactId[] };
   "ticket.verified": { ticket: TicketId; verifier: TicketId };
   "ticket.verification_failed": { ticket: TicketId; verifier: TicketId; reason: string };
   "ticket.audited": { ticket: TicketId; auditor: TicketId };
@@ -467,8 +473,8 @@ export type TransitionCommand =
   | { cancel: { reason?: string | null; actor: ParticipantId } }
   | { reopen: { reason?: string | null; actor: ParticipantId } }
   | { fail: { class: FailureClass; detail: string; actor: ParticipantId } }
-  | { accept: { note?: string | null; actor: ParticipantId } }
-  | { reject: { reason: string; actor: ParticipantId } }
+  | { accept: { note?: string | null; actor: ParticipantId; expected_submission_seq?: number } }
+  | { reject: { reason: string; actor: ParticipantId; expected_submission_seq?: number } }
   | { retry: { guidance?: string | null; actor: ParticipantId } };
 
 export interface AcquireLeaseInput {

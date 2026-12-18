@@ -1,7 +1,7 @@
 //! The `sched`, `lease`, and `run` command groups: everything that drives the scheduler
 //! ([`tm_scheduler`]) or executes a ticket through [`tm_agent`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -255,6 +255,343 @@ pub fn spawn_headless_background_runner(
         std::sync::Arc::new(crate::dispatch::HeadlessApprovalSink),
     )?;
     Ok(spawn_runner_loop(project, interval, dispatcher))
+}
+
+/// File (under `project.state_dir`) holding optional scheduler policy overrides.
+const SCHEDULER_POLICY_FILE: &str = "scheduler.toml";
+
+/// Optional scheduler policy overrides parsed from `<state_dir>/scheduler.toml`.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SchedulerFileConfig {
+    tick_interval_seconds: Option<u32>,
+    default_lease_ttl_seconds: Option<u32>,
+    max_in_flight_per_project: Option<u32>,
+    max_in_flight_per_parent: Option<u32>,
+    max_concurrent_commands: Option<u32>,
+}
+
+/// Load scheduler policy overrides from `<state_dir>/scheduler.toml`, if present.
+///
+/// When absent, returns `SchedulingPolicy::conservative_default()` with all roles available and
+/// `default_tick_interval` unchanged. When present, applies any optional non-zero overrides and
+/// rejects `0` values with [`tm_types::TmError::Parse`].
+pub(crate) fn load_scheduling_policy(
+    state_dir: &Path,
+    default_tick_interval: Duration,
+) -> tm_types::Result<(tm_scheduler::SchedulingPolicy, Duration)> {
+    let mut policy = tm_scheduler::SchedulingPolicy::conservative_default();
+    policy.available_roles = tm_types::Role::ALL.iter().copied().collect();
+
+    let path = state_dir.join(SCHEDULER_POLICY_FILE);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((policy, default_tick_interval));
+        }
+        Err(err) => {
+            return Err(tm_types::TmError::Io(format!(
+                "reading {}: {err}",
+                path.display()
+            )));
+        }
+    };
+
+    let cfg: SchedulerFileConfig = toml::from_str(&raw)
+        .map_err(|err| tm_types::TmError::parse(format!("{}: {err}", path.display())))?;
+
+    let require_positive = |field: &str, value: u32| -> tm_types::Result<u32> {
+        if value == 0 {
+            Err(tm_types::TmError::parse(format!(
+                "{}: `{field}` must be greater than 0",
+                path.display()
+            )))
+        } else {
+            Ok(value)
+        }
+    };
+
+    let tick_interval = if let Some(secs) = cfg.tick_interval_seconds {
+        let secs = require_positive("tick_interval_seconds", secs)?;
+        policy.tick_interval_seconds = secs;
+        Duration::from_secs(u64::from(secs))
+    } else {
+        default_tick_interval
+    };
+    if let Some(ttl) = cfg.default_lease_ttl_seconds {
+        policy.default_lease_ttl_seconds = require_positive("default_lease_ttl_seconds", ttl)?;
+    }
+    if let Some(max_proj) = cfg.max_in_flight_per_project {
+        policy.max_in_flight_per_project = require_positive("max_in_flight_per_project", max_proj)?;
+    }
+    if let Some(max_parent) = cfg.max_in_flight_per_parent {
+        policy.max_in_flight_per_parent = require_positive("max_in_flight_per_parent", max_parent)?;
+    }
+    if let Some(max_cmds) = cfg.max_concurrent_commands {
+        policy.max_concurrent_commands = require_positive("max_concurrent_commands", max_cmds)?;
+    }
+
+    Ok((policy, tick_interval))
+}
+
+/// Handle to a background scheduler runner that supports cooperative, bounded shutdown.
+///
+/// Dropping a `BackgroundRunner` without calling [`Self::drain`], [`Self::abort_and_settle`], or
+/// [`Self::abort`] signals shutdown and aborts both its tick loop and any tracked in-flight
+/// worker runs so a failed startup path never leaks detached work.
+pub struct BackgroundRunner {
+    shutdown: tokio::sync::watch::Sender<bool>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+    dispatcher: Option<Arc<tm_scheduler::ExecutorDispatcher>>,
+}
+
+impl BackgroundRunner {
+    /// Signal the background runner to stop starting new scheduler ticks and cancel in-flight
+    /// worker runs.
+    ///
+    /// Idempotent. Any tick already in progress finishes its SQLite transaction cleanly before
+    /// the runner loop exits, and tracked workers unwind and release their leases.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.send_if_modified(|stopped| {
+            if *stopped {
+                false
+            } else {
+                *stopped = true;
+                true
+            }
+        });
+        if let Some(dispatcher) = &self.dispatcher {
+            dispatcher.begin_shutdown();
+        }
+    }
+
+    /// Signal shutdown and wait for both the runner tick loop and any tracked in-flight worker
+    /// tasks to exit cleanly.
+    ///
+    /// Cancel-safe: dropping the returned future before completion leaves any still-unfinished
+    /// tick loop handle and any remaining dispatcher worker handles intact (while clearing the
+    /// tick loop handle as soon as it resolves so it is never polled a second time) so the caller
+    /// can subsequently call [`Self::abort_and_settle`] or [`Self::abort`]. Returns `true` if the
+    /// runner loop exited cleanly, or `false` if the task terminated abnormally or was cancelled.
+    pub async fn wait_until_stopped(&mut self) -> bool {
+        self.begin_shutdown();
+        let loop_clean = if let Some(handle) = self.handle.as_mut() {
+            let res = handle.await;
+            self.handle = None;
+            match res {
+                Ok(()) => true,
+                Err(err) => {
+                    if !err.is_cancelled() {
+                        tracing::warn!(error = %err, "background runner task exited abnormally");
+                    }
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if let Some(dispatcher) = &self.dispatcher {
+            dispatcher.wait_until_drained().await;
+        }
+        loop_clean
+    }
+
+    /// Signal shutdown and wait up to `grace` for the runner task and tracked workers to exit
+    /// cleanly.
+    ///
+    /// Returns `true` if the runner exited cleanly before `grace` elapsed, or `false` if `grace`
+    /// elapsed (in which case remaining tasks are aborted cleanly) or the task terminated
+    /// abnormally.
+    pub async fn drain(mut self, grace: Duration) -> bool {
+        match tokio::time::timeout(grace, self.wait_until_stopped()).await {
+            Ok(clean) => clean,
+            Err(_) => {
+                if let Some(handle) = self.handle.take() {
+                    handle.abort();
+                }
+                if let Some(dispatcher) = &self.dispatcher {
+                    dispatcher.abort_all();
+                }
+                false
+            }
+        }
+    }
+
+    /// Signal shutdown, abort the runner task and any tracked in-flight worker tasks, and wait up
+    /// to `settle_grace` for them to drop their owned state handles and child process groups
+    /// cleanly.
+    pub async fn abort_and_settle(mut self, settle_grace: Duration) {
+        self.begin_shutdown();
+        let handle = self.handle.take();
+        if let Some(handle) = &handle {
+            handle.abort();
+        }
+        let handle_settle = async {
+            if let Some(handle) = handle {
+                let _ = tokio::time::timeout(settle_grace, handle).await;
+            }
+        };
+        let dispatcher_settle = async {
+            if let Some(dispatcher) = &self.dispatcher {
+                dispatcher.abort_and_settle(settle_grace).await;
+            }
+        };
+        tokio::join!(handle_settle, dispatcher_settle);
+    }
+
+    /// Signal shutdown and immediately abort the runner task and tracked in-flight workers
+    /// without waiting for them to drain.
+    pub fn abort(mut self) {
+        self.begin_shutdown();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+        if let Some(dispatcher) = &self.dispatcher {
+            dispatcher.abort_all();
+        }
+    }
+}
+
+impl Drop for BackgroundRunner {
+    fn drop(&mut self) {
+        self.begin_shutdown();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+        if let Some(dispatcher) = &self.dispatcher {
+            dispatcher.abort_all();
+        }
+    }
+}
+
+/// A prepared background scheduler runner whose policy and headless dispatcher have already been
+/// built and validated, but whose tick loop has not been spawned yet.
+///
+/// Splitting preparation from [`Self::start`] lets `tm serve` report accurate worker availability
+/// in `ServerConfig` while ensuring no scheduler tick can acquire a lease until the listener is
+/// bound, `AppState` is open, and `serve.token` is written.
+pub(crate) struct PreparedBackgroundRunner {
+    project: Arc<Project>,
+    policy: tm_scheduler::SchedulingPolicy,
+    interval: Duration,
+    dispatcher: Arc<tm_scheduler::ExecutorDispatcher>,
+}
+
+impl PreparedBackgroundRunner {
+    /// Spawn the background scheduler tick loop and return a stoppable [`BackgroundRunner`].
+    pub(crate) fn start(self) -> BackgroundRunner {
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = spawn_runner_loop_with_shutdown(
+            self.project,
+            self.policy,
+            self.interval,
+            Arc::clone(&self.dispatcher),
+            shutdown_rx,
+        );
+        BackgroundRunner {
+            shutdown,
+            handle: Some(handle),
+            dispatcher: Some(self.dispatcher),
+        }
+    }
+}
+
+/// Prepare a headless [`BackgroundRunner`] for `tm serve`: loads `<state_dir>/scheduler.toml`
+/// (or conservative defaults with `default_interval`) and builds the dispatcher with
+/// [`crate::dispatch::HeadlessApprovalSink`] so `human_required` tickets never block a server
+/// thread reading stdin. Call [`PreparedBackgroundRunner::start`] once the HTTP server is ready.
+pub(crate) fn prepare_headless_background_runner(
+    project: Arc<Project>,
+    default_interval: Duration,
+) -> tm_types::Result<PreparedBackgroundRunner> {
+    let (policy, interval) = load_scheduling_policy(&project.state_dir, default_interval)?;
+    let dispatcher = crate::dispatch::build_dispatcher_with_human(
+        &project,
+        tokio::runtime::Handle::current(),
+        None,
+        None,
+        Arc::new(crate::dispatch::HeadlessApprovalSink),
+    )?;
+    Ok(PreparedBackgroundRunner {
+        project,
+        policy,
+        interval,
+        dispatcher,
+    })
+}
+
+/// Like [`spawn_background_runner`], but returns a [`BackgroundRunner`] that can be asked to stop
+/// starting new ticks and drained within a bounded deadline on shutdown.
+///
+/// # Errors
+/// Fails up front if the dispatcher can't be built (typically: no provider configured).
+pub fn spawn_background_runner_stoppable(
+    project: Arc<Project>,
+    interval: Duration,
+) -> tm_types::Result<BackgroundRunner> {
+    let (policy, interval) = load_scheduling_policy(&project.state_dir, interval)?;
+    let dispatcher =
+        crate::dispatch::build_dispatcher(&project, tokio::runtime::Handle::current(), None, None)?;
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = spawn_runner_loop_with_shutdown(
+        project,
+        policy,
+        interval,
+        Arc::clone(&dispatcher),
+        shutdown_rx,
+    );
+    Ok(BackgroundRunner {
+        shutdown,
+        handle: Some(handle),
+        dispatcher: Some(dispatcher),
+    })
+}
+
+fn spawn_runner_loop_with_shutdown(
+    project: Arc<Project>,
+    policy: tm_scheduler::SchedulingPolicy,
+    interval: Duration,
+    dispatcher: Arc<tm_scheduler::dispatch::ExecutorDispatcher>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let loop_driver =
+            tm_scheduler::SchedulerLoop::new(&project.store, project.clock.clone(), policy)
+                .with_dispatcher(dispatcher);
+        let mut timer = tokio::time::interval(interval);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = async { let _ = shutdown_rx.wait_for(|&stopped| stopped).await; } => break,
+                _ = timer.tick() => {}
+            }
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            match is_scheduler_paused(&project) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "background runner could not read the pause flag");
+                    continue;
+                }
+            }
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            match loop_driver.tick(scheduler_actor()) {
+                Ok(events) if !events.is_empty() => {
+                    tracing::debug!(events = events.len(), "background runner tick");
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "background runner tick failed"),
+            }
+        }
+    })
 }
 
 fn spawn_runner_loop(
@@ -1829,6 +2166,32 @@ fn is_scheduler_paused(project: &Project) -> tm_types::Result<bool> {
 }
 
 #[cfg(test)]
+impl BackgroundRunner {
+    pub(crate) fn from_test_parts(
+        shutdown: tokio::sync::watch::Sender<bool>,
+        handle: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        BackgroundRunner {
+            shutdown,
+            handle: Some(handle),
+            dispatcher: None,
+        }
+    }
+
+    pub(crate) fn from_test_parts_with_dispatcher(
+        shutdown: tokio::sync::watch::Sender<bool>,
+        handle: tokio::task::JoinHandle<()>,
+        dispatcher: Arc<tm_scheduler::ExecutorDispatcher>,
+    ) -> Self {
+        BackgroundRunner {
+            shutdown,
+            handle: Some(handle),
+            dispatcher: Some(dispatcher),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3219,5 +3582,227 @@ mod tests {
             strict.is_some(),
             "--strict-replay must turn cassette exhaustion into a hard error"
         );
+    }
+
+    #[tokio::test]
+    async fn background_runner_drains_cleanly_and_aborts_when_deadline_elapses() {
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(async move {
+            let _ = rx.wait_for(|&stopped| stopped).await;
+        });
+        let runner = BackgroundRunner::from_test_parts(tx, handle);
+        runner.begin_shutdown();
+        let drained = runner.drain(Duration::from_secs(1)).await;
+        assert!(
+            drained,
+            "cooperative runner should drain cleanly before deadline"
+        );
+
+        let (tx_stuck, _rx_stuck) = tokio::sync::watch::channel(false);
+        let stuck_handle = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+        });
+        let stuck_runner = BackgroundRunner::from_test_parts(tx_stuck, stuck_handle);
+        let drained_stuck = tokio::time::timeout(
+            Duration::from_secs(1),
+            stuck_runner.drain(Duration::from_millis(50)),
+        )
+        .await
+        .expect("stuck runner drain should complete well within 1s");
+        assert!(
+            !drained_stuck,
+            "stuck runner should report false and abort when deadline elapses"
+        );
+    }
+
+    #[test]
+    fn load_scheduling_policy_defaults_when_file_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (policy, interval) =
+            load_scheduling_policy(dir.path(), Duration::from_secs(2)).expect("default policy");
+        let mut expected = tm_scheduler::SchedulingPolicy::conservative_default();
+        expected.available_roles = tm_types::Role::ALL.iter().copied().collect();
+        assert_eq!(policy, expected);
+        assert_eq!(interval, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn load_scheduling_policy_applies_overrides_and_rejects_zero_values() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SCHEDULER_POLICY_FILE);
+        std::fs::write(
+            &path,
+            "tick_interval_seconds = 1\ndefault_lease_ttl_seconds = 3\nmax_in_flight_per_project = 1\nmax_in_flight_per_parent = 2\nmax_concurrent_commands = 4\n",
+        )
+        .expect("write scheduler.toml");
+
+        let (policy, interval) =
+            load_scheduling_policy(dir.path(), Duration::from_secs(2)).expect("override policy");
+        assert_eq!(interval, Duration::from_secs(1));
+        assert_eq!(policy.tick_interval_seconds, 1);
+        assert_eq!(policy.default_lease_ttl_seconds, 3);
+        assert_eq!(policy.max_in_flight_per_project, 1);
+        assert_eq!(policy.max_in_flight_per_parent, 2);
+        assert_eq!(policy.max_concurrent_commands, 4);
+        assert_eq!(
+            policy.available_roles,
+            tm_types::Role::ALL.iter().copied().collect()
+        );
+
+        std::fs::write(&path, "default_lease_ttl_seconds = 0\n").expect("write zero ttl");
+        let err = load_scheduling_policy(dir.path(), Duration::from_secs(2))
+            .expect_err("zero TTL must be rejected");
+        assert!(matches!(err, tm_types::TmError::Parse(_)), "{err:?}");
+
+        std::fs::write(&path, "unknown_key = 42\n").expect("write unknown key");
+        let err = load_scheduling_policy(dir.path(), Duration::from_secs(2))
+            .expect_err("unknown field must be rejected");
+        assert!(matches!(err, tm_types::TmError::Parse(_)), "{err:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_runner_abort_and_settle_after_loop_exited_does_not_double_poll_handle() {
+        struct BlockingPack {
+            entered_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl tm_scheduler::dispatch::ContextPackSource for BlockingPack {
+            fn compile(&self, _ticket: &TicketId) -> tm_types::Result<String> {
+                if let Some(tx) = self.entered_tx.lock().expect("entered_tx mutex").take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().expect("release_rx mutex").take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                Ok("<pack>".to_string())
+            }
+        }
+
+        struct NoopExecutor;
+
+        #[async_trait::async_trait]
+        impl tm_core::Executor for NoopExecutor {
+            fn id(&self) -> &str {
+                "noop-exec"
+            }
+
+            fn capabilities(&self) -> tm_core::ExecutorCapabilities {
+                tm_core::ExecutorCapabilities {
+                    streaming: false,
+                    tool_use: true,
+                    patch_output: false,
+                    interactive: false,
+                    accepts_context_pack: true,
+                    sandboxed: true,
+                    max_context_tokens: None,
+                    cost_class: tm_core::CostClass::Cheap,
+                }
+            }
+
+            async fn execute(
+                &self,
+                task: tm_core::ExecutorTask,
+            ) -> tm_types::Result<tm_core::ExecutorOutcome> {
+                Ok(tm_core::ExecutorOutcome {
+                    ticket: task.ticket,
+                    summary: "done".to_string(),
+                    evidence: Vec::new(),
+                    patch: None,
+                    usage: tm_types::Spend::default(),
+                    decisions: Vec::new(),
+                    failure: None,
+                })
+            }
+
+            async fn cancel(&self, _handle: &tm_core::ExecutionHandle) -> tm_types::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.take();
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = test_project(dir.path());
+        let ticket_id = queued_ticket(&project, "cancel mid-drain regression");
+        let ticket = project.store.view().expect("view").tickets[&ticket_id].clone();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let mut release_guard = ReleaseOnDrop(Some(release_tx));
+
+        let exec = Arc::new(NoopExecutor);
+        let mut registry = tm_scheduler::dispatch::ExecutorRegistry::new(exec.clone());
+        registry.register(tm_types::Role::CoderFast, exec);
+        let dispatcher = Arc::new(tm_scheduler::ExecutorDispatcher::new(
+            project.store.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(BlockingPack {
+                entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+                release_rx: std::sync::Mutex::new(Some(release_rx)),
+            }),
+            registry,
+            None,
+        ));
+        dispatcher
+            .dispatch(&ticket_id, &ticket, 60, project.actor.clone())
+            .expect("dispatch");
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("worker entered compile")
+            .expect("entered channel");
+
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let loop_exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loop_exited_task = Arc::clone(&loop_exited);
+        let loop_handle = tokio::spawn(async move {
+            let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
+            loop_exited_task.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let mut runner = BackgroundRunner::from_test_parts_with_dispatcher(
+            shutdown_tx,
+            loop_handle,
+            Arc::clone(&dispatcher),
+        );
+
+        // Cancel `wait_until_stopped` AFTER the tick loop handle already completed and while
+        // `dispatcher.wait_until_drained()` is still pending — matching a second signal or
+        // shutdown grace timeout in `tm serve`.
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(50), runner.wait_until_stopped())
+                .await
+                .is_err();
+        assert!(
+            timed_out,
+            "wait_until_stopped should time out on blocked worker"
+        );
+        assert!(
+            loop_exited.load(std::sync::atomic::Ordering::SeqCst),
+            "tick loop handle should already have completed before timeout"
+        );
+
+        // Must NOT panic with "JoinHandle polled after completion".
+        runner.abort_and_settle(Duration::from_millis(20)).await;
+        drop(release_guard.0.take());
+
+        // Ensure the unblocked worker task finishes unwinding before `TempDir` drops.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let view = project.store.view().expect("view");
+                if view.tickets[&ticket_id].state == tm_core::TicketState::Ready
+                    && view.leases.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker task should unwind and release its lease once unblocked");
     }
 }
