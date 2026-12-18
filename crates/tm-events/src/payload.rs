@@ -27,7 +27,7 @@ use crate::kind::EventKind;
 macro_rules! payload_kinds {
     ($(
         $doc:literal, $struct:ident, $variant:ident, $kind:ident, $accessor:ident, {
-            $($field:ident : $ty:ty),* $(,)?
+            $($(#[$field_attr:meta])* $field:ident : $ty:ty),* $(,)?
         }
     );* $(;)?) => {
         $(
@@ -35,6 +35,7 @@ macro_rules! payload_kinds {
             #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
             pub struct $struct {
                 $(
+                    $(#[$field_attr])*
                     #[allow(missing_docs)]
                     pub $field: $ty,
                 )*
@@ -155,6 +156,9 @@ payload_kinds! {
     "Payload for `ticket.submitted`.", TicketSubmittedPayload, TicketSubmitted, TicketSubmitted, as_ticket_submitted, {
         ticket: TicketId,
         summary: String,
+        /// Exact artifact IDs linked by this submission, absent from older events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<Vec<ArtifactId>>,
     };
     "Payload for `ticket.verified`.", TicketVerifiedPayload, TicketVerified, TicketVerified, as_ticket_verified, {
         ticket: TicketId,

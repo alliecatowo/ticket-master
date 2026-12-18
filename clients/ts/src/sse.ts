@@ -8,6 +8,7 @@
 // identically under Node's `fetch` and a browser's.
 
 import type { WireEvent } from "./domain.js";
+import { serverRoute } from "./serverUrl.js";
 
 /** One raw SSE frame, before this module's caller interprets `data` as JSON. */
 export interface RawSseFrame {
@@ -129,7 +130,7 @@ export async function* subscribeToEvents(
     opts.signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
-      const url = new URL("/events", opts.baseUrl);
+      const url = serverRoute(opts.baseUrl, "/events");
       url.searchParams.set("from", String(nextExpectedSeq - 1));
       const headers: Record<string, string> = { Accept: "text/event-stream" };
       if (opts.token) headers.Authorization = `Bearer ${opts.token}`;

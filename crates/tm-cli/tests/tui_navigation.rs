@@ -337,3 +337,94 @@ fn tab_cycles_the_hub_and_esc_returns_straight_to_chat() {
 
     quit(&mut pty);
 }
+
+/// Trigger a real startup warning after the alternate screen opens. Both
+/// entry points share stderr with the PTY unless the caller redirects it.
+#[cfg(unix)]
+fn noisy_session(
+    project: &std::path::Path,
+    home: &std::path::Path,
+    tickets: bool,
+    redirect: bool,
+) -> support::Pty {
+    let mut cmd = if redirect {
+        let mut sh = CommandBuilder::new("/bin/sh");
+        sh.args([
+            "-c",
+            r#"exec "$@" 2>"$TM_HOME/trace.log""#,
+            "sh",
+            env!("CARGO_BIN_EXE_tm"),
+        ]);
+        sh
+    } else {
+        CommandBuilder::new(env!("CARGO_BIN_EXE_tm"))
+    };
+    cmd.env_clear();
+    cmd.cwd(project);
+    cmd.env("PATH", "/usr/bin:/bin");
+    cmd.env("HOME", home);
+    cmd.env("TM_HOME", home);
+    cmd.env("HF_HOME", home.join("empty-hf-cache"));
+    cmd.env("TM_EMBEDDER", "potion");
+    cmd.env("TM_EMBEDDER_DOWNLOAD", "0");
+    cmd.env("TM_TEST_MOCK_PROVIDER", "1");
+    cmd.env("TM_NOTIFY", "0");
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("RUST_LOG", "warn");
+    // Exercise the combined subscriber on feature builds. Bare warnings do
+    // not create spans and require no collector.
+    #[cfg(feature = "otel")]
+    cmd.env("TM_OTEL_ENDPOINT", "http://127.0.0.1:0/v1/traces");
+    cmd.arg("--project");
+    cmd.arg(project);
+    if tickets {
+        cmd.arg("tickets");
+    }
+    support::Pty::spawn(cmd, 100, 30).expect("spawn TUI with tracing enabled")
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_warnings_wait_for_the_shell_without_corrupting_milestones() {
+    let wait = Duration::from_secs(10);
+    for tickets in [false, true] {
+        let (project, _) = init_project_with_one_ticket();
+        let home = tempfile::tempdir().expect("temporary home");
+        let mut pty = noisy_session(project.path(), home.path(), tickets, false);
+        if !tickets {
+            assert!(has(&pty.wait_for(CHAT_MARK, wait), CHAT_MARK));
+            pty.write(b"/tickets\r").expect("open tickets");
+        }
+        assert!(has(&pty.wait_for(TICKETS_MARK, wait), TICKETS_MARK));
+        pty.write(TAB).expect("open board");
+        assert!(has(&pty.wait_for(BOARD_MARK, wait), BOARD_MARK));
+        pty.write(TAB).expect("open milestones");
+        let screen = pty.wait_for(MILESTONES_MARK, wait);
+        assert!(
+            has(&screen, MILESTONES_MARK),
+            "corrupted milestones: {screen:?}"
+        );
+        assert!(!has(&screen, "and downloading"));
+        pty.write(&[ESC]).expect("return to chat");
+        assert!(has(&pty.wait_for(CHAT_MARK, wait), CHAT_MARK));
+        quit(&mut pty);
+        let shell = pty.wait_for("Potion model", wait);
+        assert!(!pty.alternate_screen());
+        assert!(has(&shell, "Potion model"), "lost warning: {shell:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_tui_logs_are_live_while_chat_is_open() {
+    let (project, _) = init_project_with_one_ticket();
+    let home = tempfile::tempdir().expect("temporary home");
+    let mut pty = noisy_session(project.path(), home.path(), false, true);
+    let screen = pty.wait_for(CHAT_MARK, Duration::from_secs(10));
+    assert!(has(&screen, CHAT_MARK));
+    assert!(pty.alternate_screen());
+    let log = std::fs::read_to_string(home.path().join("trace.log")).expect("redirected logs");
+    assert!(!log.contains("exporter failed to initialize"));
+    assert!(log.contains("no local Potion model cached"));
+    quit(&mut pty);
+}

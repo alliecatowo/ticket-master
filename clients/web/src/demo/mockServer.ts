@@ -12,10 +12,13 @@
 
 import type {
   Decision,
+  Evidence,
   Milestone,
   PresenceSnapshot,
+  ReviewSubmission,
   StateSnapshot,
   Ticket,
+  TicketReview,
   TicketState,
   WireEvent,
 } from "../api/types";
@@ -29,6 +32,8 @@ class DemoProject {
   readonly events: WireEvent[] = [];
   readonly tickets = new Map<string, Ticket>();
   readonly leases = new Map<string, { id: string; ticket: string; holder: string; heartbeat: string }>();
+  readonly evidence: Evidence[] = [];
+  readonly latestSubmission = new Map<string, ReviewSubmission>();
   private readonly listeners = new Set<Listener>();
   private nextTicket = 1;
   private clock: number;
@@ -168,8 +173,27 @@ class DemoProject {
   }
 
   submit(id: string, lease: string, summary: string, evidence: { artifact: string; kind: string; summary: string }, actor: string) {
+    const entry: Evidence = {
+      ticket: id,
+      kind: evidence.kind,
+      artifact: evidence.artifact,
+      produced_by: actor,
+      ts: this.ts(),
+      summary: evidence.summary,
+    };
+    this.evidence.push(entry);
     this.emit("ticket.updated", id, { ticket: id, fields: { evidence_attached: evidence } }, actor);
-    this.emit("ticket.submitted", id, { ticket: id, summary }, actor);
+    const submitted = this.emit(
+      "ticket.submitted",
+      id,
+      { ticket: id, summary, evidence: [evidence.artifact] },
+      actor,
+    );
+    this.latestSubmission.set(id, {
+      seq: submitted.seq,
+      summary,
+      evidence: [entry],
+    });
     this.move(id, "submitted", actor);
     this.leases.delete(lease);
     this.emit("ticket.lease_released", id, { ticket: id, lease }, actor);
@@ -396,8 +420,20 @@ class DemoProject {
       decisions,
       milestones,
       artifacts: [],
-      evidence: [],
+      evidence: this.evidence.map((e) => ({ ...e })),
       budgets: [],
+    };
+  }
+
+  review(id: string): TicketReview {
+    const t = this.tickets.get(id);
+    if (!t) throw new DemoError(404, "not_found", `no ticket ${id}`);
+    const submission = this.latestSubmission.get(id);
+    return {
+      ticket: { ...t },
+      submission: submission
+        ? { ...submission, evidence: submission.evidence.map((e) => ({ ...e })) }
+        : null,
     };
   }
 
@@ -416,7 +452,19 @@ class DemoProject {
 
   // ---- write side -----------------------------------------------------------------------
 
-  transition(id: string, body: Record<string, { actor: string; note?: string | null; reason?: string | null; guidance?: string | null }>): WireEvent[] {
+  transition(
+    id: string,
+    body: Record<
+      string,
+      {
+        actor: string;
+        note?: string | null;
+        reason?: string | null;
+        guidance?: string | null;
+        expected_submission_seq?: number;
+      }
+    >,
+  ): WireEvent[] {
     const t = this.tickets.get(id);
     if (!t) throw new DemoError(404, "not_found", `no ticket ${id}`);
     const before = this.events.length;
@@ -428,6 +476,17 @@ class DemoProject {
         throw new DemoError(409, "invalid_transition", `invalid transition: ${verb} from ${t.state}`);
       }
     };
+    const checkExpectedSubmission = () => {
+      if (args.expected_submission_seq === undefined) return;
+      const latestSeq = this.latestSubmission.get(id)?.seq;
+      if (latestSeq !== args.expected_submission_seq) {
+        throw new DemoError(
+          409,
+          "conflict",
+          `conflict: ${id} no longer has the reviewed submission; refresh the review before deciding`,
+        );
+      }
+    };
     this.clock = Date.now();
     switch (verb) {
       case "activate":
@@ -436,6 +495,7 @@ class DemoProject {
         this.runWorkerOn(id);
         break;
       case "accept":
+        checkExpectedSubmission();
         need("submitted");
         this.emit("ticket.verified", id, { ticket: id }, "system:verifier");
         this.close(id, args.note || "accepted", actor);
@@ -443,8 +503,12 @@ class DemoProject {
         if (id === "T-5" && this.tickets.get("T-6")?.state === "blocked") this.move("T-6", "ready", "system:scheduler");
         break;
       case "reject":
+        if (!args.reason || !args.reason.trim()) {
+          throw new DemoError(400, "bad_request", `rejection reason for ${id} cannot be blank`);
+        }
+        checkExpectedSubmission();
         need("submitted");
-        this.emit("ticket.verification_failed", id, { ticket: id, reason: args.reason ?? "" }, actor);
+        this.emit("ticket.verification_failed", id, { ticket: id, reason: args.reason.trim() }, actor);
         this.move(id, "rework", actor);
         break;
       case "retry":
@@ -492,6 +556,10 @@ export function createDemoFetch(): typeof fetch {
         const before = project.events.length;
         const ticket = project.create(req.objective, req.actor);
         return json(201, { ticket: { ...ticket }, events: project.events.slice(before) });
+      }
+      const review = path.match(/^\/tickets\/([^/]+)\/review$/);
+      if (review && method === "GET") {
+        return json(200, project.review(decodeURIComponent(review[1])));
       }
       const transition = path.match(/^\/tickets\/([^/]+)\/transition$/);
       if (transition && method === "POST") {

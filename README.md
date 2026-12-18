@@ -130,6 +130,10 @@ mise run build            # build just the `tm` binary
 | Health check | `tm doctor` |
 | Full gate before you call it done | `mise run verify` |
 
+For live diagnostics during a fullscreen session, run `RUST_LOG=warn tm 2>trace.log`.
+When stderr is a terminal, `tm` waits until the screen closes to print the first
+64 KiB of complete log records and tells you if it dropped any later records.
+
 ---
 
 ## 🎛️ Slash commands
