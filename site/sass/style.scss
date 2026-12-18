@@ -227,6 +227,11 @@ code, kbd, pre { font-family: var(--mono); }
   background: transparent; border: 1px solid var(--term-line); border-radius: 4px; padding: 2px 8px; cursor: pointer;
 }
 .copy:hover { color: var(--term-fg); border-color: var(--t-purple); }
+.copy-status { font-family: var(--mono); font-size: 11px; color: var(--term-mute); }
+.copy-fallback {
+  flex: 1 0 100%; width: 100%; font: inherit; font-family: var(--mono); color: var(--term-fg);
+  background: var(--term-bg-2); border: 1px solid var(--term-line); border-radius: 4px; padding: 6px 8px;
+}
 
 // ---------------------------------------------------------------- home
 
@@ -254,7 +259,7 @@ code, kbd, pre { font-family: var(--mono); }
   background: var(--term-bg); color: var(--term-fg); border-radius: 8px; font-family: var(--mono); font-size: 14px;
   border: 1px solid #00000040;
 }
-.fare .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 14px; }
+.fare .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 14px; }
 .fare .row + .row { border-top: 1px dashed var(--term-line); }
 .fare code { min-width: 0; overflow-x: auto; white-space: nowrap; scrollbar-width: none; }
 .fare .tag { color: var(--term-mute); font-size: 12px; }
@@ -263,7 +268,6 @@ code, kbd, pre { font-family: var(--mono); }
   .hero { padding-top: 28px; }
   .hero .lede { font-size: 18px; }
   .fare { font-size: 12.5px; }
-  .fare .row { flex-wrap: wrap; }
 }
 
 .hero-ticket .body { padding: 0; background: var(--term-bg); }
