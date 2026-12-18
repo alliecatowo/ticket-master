@@ -3,14 +3,27 @@ import * as vscode from "vscode";
 import { DecisionCodeLensProvider } from "./codelens/decisionCodeLensProvider";
 import { registerCommands } from "./commands/commands";
 import { LeaseDecorationProvider } from "./leases/leaseDecorationProvider";
+import {
+  authErrorMessage,
+  configuredServerDestination,
+  errorMessage,
+  isAuthError,
+  serverCredentials,
+} from "./serverCredentials";
 import { TicketTreeProvider } from "./tree/ticketTreeProvider";
 
 export function activate(context: vscode.ExtensionContext): void {
-  const config = vscode.workspace.getConfiguration("ticketmaster");
-  const baseUrl = config.get<string>("serverUrl", "http://127.0.0.1:4180");
+  let baseUrl: string;
+  try {
+    baseUrl = configuredServerDestination();
+  } catch (error) {
+    void vscode.window.showErrorMessage(`Ticketmaster: ${errorMessage(error)} Fix the setting and reload the window.`);
+    return;
+  }
   const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 
-  const client = new TicketmasterClient({ baseUrl });
+  const credentials = serverCredentials(context, baseUrl);
+  const client = new TicketmasterClient({ baseUrl, fetch: credentials.authenticatedFetch });
 
   const treeProvider = new TicketTreeProvider(client);
   const treeView = vscode.window.createTreeView("ticketmaster.milestonesView", {
@@ -28,20 +41,55 @@ export function activate(context: vscode.ExtensionContext): void {
     codeLensProvider,
   );
 
+  async function refreshTree(): Promise<void> {
+    try {
+      await treeProvider.refresh();
+    } catch (error) {
+      if (isAuthError(error)) {
+        void Promise.resolve(
+          vscode.window.showWarningMessage(
+            `Ticketmaster: ${authErrorMessage(error)}`,
+            "Set Server Token",
+          ),
+        ).then((action) => {
+          if (action === "Set Server Token") {
+            void runSetServerToken();
+          }
+        });
+      } else {
+        void vscode.window.showWarningMessage(`Ticketmaster: ${errorMessage(error)}`);
+      }
+    }
+  }
+
+  async function runSetServerToken(): Promise<void> {
+    try {
+      if (await credentials.promptForToken()) {
+        await refreshTree();
+        void leaseDecorationProvider.refresh().catch(() => undefined);
+        void codeLensProvider.refresh().catch(() => undefined);
+      }
+    } catch (error) {
+      void vscode.window.showErrorMessage(`Ticketmaster: ${errorMessage(error)}`);
+    }
+  }
+
   registerCommands(context, {
     client,
     treeProvider,
     leaseDecorationProvider,
     codeLensProvider,
+    setServerToken: runSetServerToken,
   });
 
-  context.subscriptions.push(treeView, leaseDecorationProvider, codeLensRegistration);
+  context.subscriptions.push(
+    treeView,
+    leaseDecorationProvider,
+    codeLensRegistration,
+    vscode.commands.registerCommand("ticketmaster.setServerToken", runSetServerToken),
+  );
 
-  void treeProvider.refresh().catch((err) => {
-    void vscode.window.showWarningMessage(
-      `Ticketmaster: could not reach tm-server at ${baseUrl}: ${String(err)}`,
-    );
-  });
+  void refreshTree();
   void leaseDecorationProvider.refresh().catch(() => undefined);
   void codeLensProvider.refresh().catch(() => undefined);
 }
