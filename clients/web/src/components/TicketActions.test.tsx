@@ -43,6 +43,75 @@ describe("TicketActions keyboard behavior", () => {
     await waitFor(() =>
       expect(act).toHaveBeenCalledWith("T-1", { type: "cancel", reason: "no longer needed" }),
     );
+    // Focus must not drop to <body> once the reason input is removed.
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("cancel-notice")));
+    expect(screen.getByTestId("cancel-notice").textContent).toBe("Cancelled T-1.");
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("keeps focus off <body> when the ticket becomes cancelled while the prompt is open", async () => {
+    const { rerender } = render(<TicketActions overview={overview("submitted")} />);
+    fireEvent.click(screen.getByTestId("action-cancel"));
+    fireEvent.change(screen.getByLabelText("Reason for cancelling"), { target: { value: "dup" } });
+    rerender(<TicketActions overview={overview("cancelled")} />);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("cancel-notice")));
+    expect(screen.getByTestId("cancel-notice").textContent).toContain("T-1 is now cancelled");
+    expect(screen.queryByLabelText("Reason for cancelling")).toBeNull();
+    expect(act).not.toHaveBeenCalled();
+  });
+
+  it("keeps the cancel prompt and typed reason when the ticket stays cancellable", () => {
+    const { rerender } = render(<TicketActions overview={overview("submitted")} />);
+    fireEvent.click(screen.getByTestId("action-cancel"));
+    fireEvent.change(screen.getByLabelText("Reason for cancelling"), { target: { value: "dup" } });
+    rerender(<TicketActions overview={overview("running")} />);
+    const input = screen.getByLabelText("Reason for cancelling") as HTMLInputElement;
+    expect(input.value).toBe("dup");
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("keeps the prompt, reason and focus when the cancel request fails", async () => {
+    act.mockRejectedValueOnce(new Error("server down"));
+    render(<TicketActions overview={overview("submitted")} />);
+    fireEvent.click(screen.getByTestId("action-cancel"));
+    const input = screen.getByLabelText("Reason for cancelling") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "dup" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect((await screen.findByRole("alert")).textContent).toBe("server down");
+    expect(screen.getByLabelText("Reason for cancelling")).toBe(input);
+    expect(input.value).toBe("dup");
+    expect(document.activeElement).toBe(input);
+    expect(screen.queryByTestId("cancel-notice")).toBeNull();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("moves focus to the notice once an in-flight cancel settles after a state change", async () => {
+    let resolve!: () => void;
+    act.mockReturnValueOnce(new Promise<void>((r) => (resolve = r)));
+    const { rerender } = render(<TicketActions overview={overview("submitted")} />);
+    fireEvent.click(screen.getByTestId("action-cancel"));
+    fireEvent.keyDown(screen.getByLabelText("Reason for cancelling"), { key: "Enter" });
+    await waitFor(() => expect(act).toHaveBeenCalled());
+    rerender(<TicketActions overview={overview("cancelled")} />);
+    resolve();
+    await waitFor(() => expect(screen.getByTestId("cancel-notice").textContent).toBe("Cancelled T-1."));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("cancel-notice")));
+  });
+
+  it("does not steal focus from elsewhere when the prompt closes on a state change", async () => {
+    const ui = (state: string) => (
+      <>
+        <button type="button">outside</button>
+        <TicketActions overview={overview(state)} />
+      </>
+    );
+    const { rerender } = render(ui("submitted"));
+    fireEvent.click(screen.getByTestId("action-cancel"));
+    const outside = screen.getByRole("button", { name: "outside" });
+    outside.focus();
+    rerender(ui("cancelled"));
+    await screen.findByTestId("cancel-notice");
+    expect(document.activeElement).toBe(outside);
   });
 
   it("reject still focuses the textarea and closes on Escape", () => {

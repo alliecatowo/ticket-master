@@ -85,6 +85,12 @@ function conflictMessage(
   return `${detail} Refresh the review before deciding again.`;
 }
 
+/** True when keyboard focus fell back to the page (e.g. the focused control was removed). */
+function focusIsLost(): boolean {
+  const active = document.activeElement;
+  return !active || active === document.body || !active.isConnected;
+}
+
 /**
  * The actions a ticket's state allows, as in the TUI's peek: a submission offers 1 Accept / 2
  * Reject, an escalated ticket 1 Retry / 2 Retry with guidance, a draft 1 Queue it. Reject and
@@ -137,8 +143,12 @@ export function TicketActions({
   const [error, setError] = useState<string | null>(null);
   const [conflict, setConflict] = useState<string | null>(null);
   const [draftNotice, setDraftNotice] = useState<string | null>(null);
+  // Status shown (and focused) when the cancel confirmation closes because the ticket was
+  // cancelled or left a cancellable state, so keyboard focus never drops to `document.body`.
+  const [cancelNotice, setCancelNotice] = useState<string | null>(null);
   const field = useRef<HTMLTextAreaElement & HTMLInputElement>(null);
   const cancelTrigger = useRef<HTMLButtonElement>(null);
+  const cancelNoticeRef = useRef<HTMLParagraphElement>(null);
   const restoreCancelFocus = useRef(false);
 
   // Reset synchronously on ticket switch or real state/submission replacement (never in a mount
@@ -155,10 +165,13 @@ export function TicketActions({
     setError(null);
     setConflict(null);
     setDraftNotice(null);
+    setCancelNotice(null);
   } else {
     if (prevState !== overview.state) {
       setPrevState(overview.state);
-      if (mode === "reject" && prevState === "submitted" && overview.state !== "submitted") {
+      if (mode === "cancel" && showCancel && canCancel(overview.state)) {
+        // Still cancellable: keep the confirmation open with the typed reason intact.
+      } else if (mode === "reject" && prevState === "submitted" && overview.state !== "submitted") {
         setMode(null);
         setText("");
         setDraftSubmissionSeq(undefined);
@@ -167,6 +180,11 @@ export function TicketActions({
           `Loaded latest state (${stateWord(overview.state)}). Your earlier send-back draft was cleared.`,
         );
       } else if (mode !== "reject") {
+        if (mode === "cancel") {
+          setCancelNotice(
+            `${overview.id} is now ${stateWord(overview.state)}. The cancel confirmation was closed.`,
+          );
+        }
         setMode(null);
         setText("");
         setDraftSubmissionSeq(undefined);
@@ -209,6 +227,14 @@ export function TicketActions({
     }
   }, [mode]);
 
+  // After the cancel confirmation closes on success or on a state change, its input (and
+  // possibly the trigger) is gone. Once nothing is pending, move focus to the status notice —
+  // but only if focus was actually lost, so we never steal it from elsewhere on the page.
+  useEffect(() => {
+    if (!cancelNotice || mode !== null || pending !== null) return;
+    if (focusIsLost()) cancelNoticeRef.current?.focus();
+  }, [cancelNotice, mode, pending]);
+
   const closeCancel = () => {
     restoreCancelFocus.current = true;
     closeForm();
@@ -228,6 +254,7 @@ export function TicketActions({
     setError(null);
     setConflict(null);
     setDraftNotice(null);
+    setCancelNotice(null);
     try {
       const fresh = await refreshExplicit();
       if (!fresh) {
@@ -268,9 +295,11 @@ export function TicketActions({
     setError(null);
     setConflict(null);
     setDraftNotice(null);
+    setCancelNotice(null);
     try {
       await act(overview.id, actionFor(choice, text, submissionSeq));
       notify("good", `${DONE[choice]} ${overview.id}`);
+      if (choice === "cancel") setCancelNotice(`${DONE.cancel} ${overview.id}.`);
       setMode(null);
       setText("");
       setDraftSubmissionSeq(undefined);
@@ -302,6 +331,7 @@ export function TicketActions({
       setError(null);
       setConflict(null);
       setDraftNotice(null);
+      setCancelNotice(null);
     } else {
       void run(choice);
     }
@@ -329,7 +359,9 @@ export function TicketActions({
 
   const showStaleBanner = hasNewerSubmission;
   const showMovedBanner = !showStaleBanner && movedOutOfReview && !conflict;
-  const hasFeedback = Boolean(showStaleBanner || showMovedBanner || draftNotice || conflict || error);
+  const hasFeedback = Boolean(
+    showStaleBanner || showMovedBanner || draftNotice || cancelNotice || conflict || error,
+  );
 
   const staleAndNotices = (
     <>
@@ -372,6 +404,17 @@ export function TicketActions({
       {draftNotice && (
         <p className="actions__notice" role="status" data-testid="review-draft-cleared">
           {draftNotice}
+        </p>
+      )}
+      {cancelNotice && (
+        <p
+          ref={cancelNoticeRef}
+          className="actions__notice"
+          role="status"
+          tabIndex={-1}
+          data-testid="cancel-notice"
+        >
+          {cancelNotice}
         </p>
       )}
     </>
@@ -527,6 +570,7 @@ export function TicketActions({
                 setText("");
                 setDraftSubmissionSeq(undefined);
                 setError(null);
+                setCancelNotice(null);
               }}
               disabled={pending !== null}
               data-testid="action-cancel"
