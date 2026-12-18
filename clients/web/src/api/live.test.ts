@@ -103,6 +103,84 @@ describe("LiveProject", () => {
     stop();
   });
 
+  it("backs off with increasing capped delays when /state works but the stream keeps ending, and resets after a healthy event", async () => {
+    const e1 = event({ seq: 1 });
+    const { client } = fakeClient(
+      [stateSnapshot({ head: 0 })],
+      [
+        { events: [], then: "close" },
+        { events: [], then: "close" },
+        { events: [], then: "close" },
+        { events: [], then: "close" },
+        { events: [e1], then: "close" },
+        { events: [], then: "close" },
+        { events: [], then: "hang" },
+      ],
+    );
+    const live = new LiveProject(client, {
+      backoffMs: [10, 20, 30],
+      // Keep the store flush from re-emitting a "reconnecting" state and duplicating a retry.
+      flushMs: 60_000,
+      now: () => 0,
+    });
+    const retries: number[] = [];
+    const stop = live.start((s) => {
+      if (s.status === "reconnecting" && s.retryAt !== null) retries.push(s.retryAt);
+    });
+    await until(() => retries.length >= 6);
+    // 10, 20, 30, 30 (capped), then the healthy event resets to 10, and the next failure is 20.
+    expect(retries.slice(0, 6)).toEqual([10, 20, 30, 30, 10, 20]);
+    stop();
+  });
+
+  it("resets the backoff when a quiet stream stayed open long enough before dropping", async () => {
+    const hold = deferred();
+    const { client, froms } = fakeClient(
+      [stateSnapshot({ head: 0 })],
+      [
+        { events: [], then: "close" },
+        { events: [], then: "close" },
+        { events: [], then: "close" },
+        { events: [], hold: hold.promise, then: "fail" },
+        { events: [], then: "hang" },
+      ],
+    );
+    let clock = 0;
+    const live = new LiveProject(client, {
+      backoffMs: [10, 20, 30],
+      flushMs: 60_000,
+      healthyAfterMs: 10_000,
+      now: () => clock,
+    });
+    const retries: number[] = [];
+    const stop = live.start((s) => {
+      if (s.status === "reconnecting" && s.retryAt !== null) retries.push(s.retryAt);
+    });
+    await until(() => froms.length === 4);
+    // The fourth stream is open and quiet; an hour passes, then it drops.
+    clock = 3_600_000;
+    hold.resolve();
+    await until(() => retries.length >= 4);
+    // Without the reset this would wait the capped 30ms.
+    expect(retries.slice(0, 4)).toEqual([10, 20, 30, 3_600_010]);
+    stop();
+  });
+
+  it("cancels a pending retry when stopped",async () => {
+    let calls = 0;
+    const client = {
+      async getState(): Promise<StateSnapshot> {
+        calls++;
+        throw new TypeError("Failed to fetch");
+      },
+    } as unknown as TicketmasterClient;
+    const stop = new LiveProject(client, { backoffMs: [20] }).start(() => {});
+    await until(() => calls === 1);
+    stop();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(calls).toBe(1);
+  });
+
   it("says connecting, not reconnecting, until the first snapshot loads", async () => {
     const client = {
       async getState(): Promise<StateSnapshot> {
