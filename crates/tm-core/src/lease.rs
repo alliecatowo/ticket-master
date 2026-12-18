@@ -4,7 +4,7 @@
 //! caller, ultimately `Store`, from [`crate::view::ProjectView`]); no SQLite here. `Store`
 //! layers persistence and event emission on top of these functions inside one `Tx`.
 
-use tm_types::{Authority, ParticipantId, TicketId, Timestamp};
+use tm_types::{Authority, LeaseId, ParticipantId, TicketId, Timestamp};
 
 use crate::ticket::{FailureClass, ResourceClaim, TicketState};
 
@@ -61,6 +61,14 @@ pub enum AcquireError {
     /// A live lease holds a conflicting exclusive resource claim.
     #[error("resource conflict acquiring lease for {0}")]
     ResourceConflict(TicketId),
+    /// A live lease already uses the proposed lease identifier.
+    #[error("lease id {id} is already held by live lease on {existing_ticket}")]
+    DuplicateLeaseId {
+        /// The proposed lease identifier that collided with a live lease.
+        id: LeaseId,
+        /// The ticket currently holding that live lease.
+        existing_ticket: TicketId,
+    },
 }
 
 /// Why [`LeaseStore::heartbeat`] refused to extend a lease.
@@ -104,16 +112,18 @@ impl LeaseStore {
     /// for `ttl_seconds` from `now`.
     ///
     /// # Errors
+    /// - [`AcquireError::AlreadyLeased`] if a live lease already holds `ticket`.
     /// - [`AcquireError::NotReady`] unless `ticket_state == TicketState::Ready`.
     /// - [`AcquireError::AuthorityNotContained`] unless `ticket_authority.contains(&authority)`.
     /// - [`AcquireError::ResourceConflict`] if any live lease in `view` holds a resource claim
     ///   that conflicts with `resources` per [`claims_conflict`].
+    /// - [`AcquireError::DuplicateLeaseId`] if any live lease in `view` already uses `id`.
     #[allow(clippy::too_many_arguments)]
     pub fn acquire(
         ticket_state: TicketState,
         ticket_authority: &Authority,
         view: &dyn LeaseView,
-        id: tm_types::LeaseId,
+        id: LeaseId,
         ticket: TicketId,
         holder: ParticipantId,
         authority: Authority,
@@ -122,8 +132,9 @@ impl LeaseStore {
         ttl_seconds: u32,
         epoch: u64,
     ) -> Result<Lease, AcquireError> {
+        let live_leases = view.live_leases();
         // Check for existing lease before the Ready check to provide a better error message
-        for live in view.live_leases() {
+        for live in &live_leases {
             if live.ticket == ticket {
                 return Err(AcquireError::AlreadyLeased {
                     ticket: ticket.clone(),
@@ -138,13 +149,21 @@ impl LeaseStore {
         if !ticket_authority.contains(&authority) {
             return Err(AcquireError::AuthorityNotContained(ticket));
         }
-        for live in view.live_leases() {
+        for live in &live_leases {
             for existing in &live.resources {
                 for requested in &resources {
                     if claims_conflict(existing, requested) {
                         return Err(AcquireError::ResourceConflict(ticket));
                     }
                 }
+            }
+        }
+        for live in &live_leases {
+            if live.id == id {
+                return Err(AcquireError::DuplicateLeaseId {
+                    id,
+                    existing_ticket: live.ticket.clone(),
+                });
             }
         }
         Ok(Lease {
@@ -406,6 +425,78 @@ mod tests {
             err_str.contains("agent:mock/worker-1"),
             "error should name the lease holder, got: {err_str}"
         );
+    }
+
+    #[test]
+    fn acquire_fails_on_duplicate_lease_id_across_distinct_tickets() {
+        let now = FixedClock::epoch().now();
+        let existing = base_lease(now);
+        let duplicate_id = existing.id.clone();
+        let existing_ticket = existing.ticket.clone();
+        let view = FixedView(vec![existing]);
+
+        let err = LeaseStore::acquire(
+            TicketState::Ready,
+            &Authority::root(),
+            &view,
+            duplicate_id.clone(),
+            other_ticket_id(),
+            holder(),
+            Authority::none(),
+            vec![],
+            now,
+            60,
+            0,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            AcquireError::DuplicateLeaseId {
+                id: duplicate_id,
+                existing_ticket,
+            }
+        );
+    }
+
+    #[test]
+    fn acquire_reports_ticket_preconditions_before_duplicate_lease_id() {
+        let now = FixedClock::epoch().now();
+        let existing = base_lease(now);
+        let duplicate_id = existing.id.clone();
+        let view = FixedView(vec![existing]);
+
+        let not_ready = LeaseStore::acquire(
+            TicketState::Blocked,
+            &Authority::root(),
+            &view,
+            duplicate_id.clone(),
+            other_ticket_id(),
+            holder(),
+            Authority::none(),
+            vec![],
+            now,
+            60,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(not_ready, AcquireError::NotReady(other_ticket_id()));
+
+        let already_leased = LeaseStore::acquire(
+            TicketState::Ready,
+            &Authority::root(),
+            &view,
+            duplicate_id,
+            ticket_id(),
+            holder(),
+            Authority::none(),
+            vec![],
+            now,
+            60,
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(already_leased, AcquireError::AlreadyLeased { .. }));
     }
 
     #[test]
