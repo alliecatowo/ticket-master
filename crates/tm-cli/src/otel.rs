@@ -85,7 +85,7 @@ pub fn install(endpoint: &str) -> anyhow::Result<SdkTracerProvider> {
 
     tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::from_default_env())
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(tracing_subscriber::fmt::layer().with_writer(|| crate::terminal_log::Writer))
         .with(otel_layer)
         .try_init()
         .map_err(|err| anyhow::anyhow!("installing tracing subscriber with OTel layer: {err}"))?;

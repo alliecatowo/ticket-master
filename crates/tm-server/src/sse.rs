@@ -141,6 +141,14 @@ pub async fn sse_handler(
     headers: HeaderMap,
     Query(params): Query<EventStreamParams>,
 ) -> Result<Sse<KeepAliveStream<BoxEventStream>>, ServerError> {
+    let shutdown_rx = state.subscribe_shutdown();
+    if *shutdown_rx.borrow() {
+        let empty: BoxEventStream = Box::pin(futures::stream::empty());
+        return Ok(
+            Sse::new(empty).keep_alive(KeepAlive::new().interval(state.config.sse_keep_alive))
+        );
+    }
+
     let from = resume_point(&headers, params);
     let mut resumer = ResumableStream::new(from);
 
@@ -151,6 +159,12 @@ pub async fn sse_handler(
     let page_size = state.config.sse_replay_page_size.max(1);
     let mut backlog = Vec::new();
     loop {
+        if *shutdown_rx.borrow() {
+            let empty: BoxEventStream = Box::pin(futures::stream::empty());
+            return Ok(
+                Sse::new(empty).keep_alive(KeepAlive::new().interval(state.config.sse_keep_alive))
+            );
+        }
         let page = state.events.read_from(resumer.next_seq(), page_size)?;
         let page_len = page.len();
         for event in page {
@@ -162,15 +176,35 @@ pub async fn sse_handler(
             break;
         }
     }
-    let backlog_stream = futures::stream::iter(backlog.into_iter().filter_map(|event| {
-        match to_sse_event(&event) {
-            Ok(sse) => Some(Ok(sse)),
-            Err(err) => {
-                tracing::warn!(seq = event.seq, %err, "dropping backlog event that failed to render");
-                None
+    if *shutdown_rx.borrow() {
+        let empty: BoxEventStream = Box::pin(futures::stream::empty());
+        return Ok(
+            Sse::new(empty).keep_alive(KeepAlive::new().interval(state.config.sse_keep_alive))
+        );
+    }
+
+    let backlog_shutdown_rx = shutdown_rx.clone();
+    let backlog_stream = futures::stream::unfold(
+        (backlog.into_iter(), backlog_shutdown_rx),
+        |(mut iter, shutdown_rx)| async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    return None;
+                }
+                let event = iter.next()?;
+                match to_sse_event(&event) {
+                    Ok(sse) => return Some((Ok(sse), (iter, shutdown_rx))),
+                    Err(err) => {
+                        tracing::warn!(
+                            seq = event.seq,
+                            %err,
+                            "dropping backlog event that failed to render"
+                        );
+                    }
+                }
             }
-        }
-    }));
+        },
+    );
 
     // `EventStream` only exposes blocking `recv`; bridge it onto a tokio channel from a
     // blocking task so the async side can await it like any other stream.
@@ -182,9 +216,16 @@ pub async fn sse_handler(
             }
         }
     });
-    let live_stream = futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|event| (event, rx))
-    })
+    let live_stream = futures::stream::unfold(
+        (rx, shutdown_rx),
+        |(mut rx, mut shutdown_rx)| async move {
+            tokio::select! {
+                biased;
+                _ = async { let _ = shutdown_rx.wait_for(|&stopped| stopped).await; } => None,
+                event = rx.recv() => event.map(|event| (event, (rx, shutdown_rx))),
+            }
+        },
+    )
     .filter_map(move |event| {
         let admitted = resumer.admit(&event);
         async move {
@@ -276,6 +317,7 @@ mod tests {
             ids,
             providers: None,
             harness: None,
+            shutdown: tokio::sync::watch::channel(false).0,
         }
     }
 
@@ -537,5 +579,88 @@ mod tests {
             vec![1, 2, 3, 4],
             "the redelivered seq 3 must not appear twice"
         );
+    }
+
+    #[tokio::test]
+    async fn signal_shutdown_closes_open_sse_stream_and_lets_graceful_shutdown_finish() {
+        use futures::StreamExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = build_state(dir.path(), 10);
+        state.events.append(make_draft()).expect("append backlog");
+
+        let app = axum::Router::new()
+            .route("/events", axum::routing::get(sse_handler))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+
+        let resp = get_events(addr, 0).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let mut stream = resp.bytes_stream();
+
+        // Read until the backlog event arrives so we know the stream is open and in live mode.
+        let mut seen = String::new();
+        let read_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !seen.contains("id: 1\n") {
+            let remaining = read_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let chunk = tokio::time::timeout(remaining, stream.next())
+                .await
+                .expect("timed out waiting for initial SSE event")
+                .expect("SSE stream ended before initial event")
+                .expect("chunk error");
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+        }
+
+        // Trigger server shutdown while the SSE stream is open.
+        state.signal_shutdown();
+        let _ = shutdown_tx.send(());
+
+        // The client stream must finish with clean EOF (None), not stall for keep-alive or error.
+        let eof_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let remaining = eof_deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, stream.next()).await {
+                Ok(Some(Ok(_chunk))) => continue,
+                Ok(None) => break,
+                Ok(Some(Err(err))) => panic!("SSE stream errored instead of clean EOF: {err}"),
+                Err(_) => {
+                    panic!("SSE stream did not close cleanly within 2s after signal_shutdown")
+                }
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), server_handle)
+            .await
+            .expect("axum::serve graceful shutdown should finish within 2s once SSE closes")
+            .expect("server task should not panic")
+            .expect("axum::serve should exit cleanly");
+    }
+
+    #[tokio::test]
+    async fn sse_handler_returns_empty_stream_immediately_when_already_shutting_down() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = build_state(dir.path(), 10);
+        state.events.append(make_draft()).expect("append backlog");
+        state.signal_shutdown();
+
+        let addr = spawn_server(state).await;
+        let resp = get_events(addr, 0).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = tokio::time::timeout(Duration::from_secs(1), resp.text())
+            .await
+            .expect("SSE request after shutdown should complete immediately")
+            .expect("read body");
+        assert!(body.is_empty(), "expected empty SSE body, got {body:?}");
     }
 }

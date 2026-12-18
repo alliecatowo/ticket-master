@@ -83,16 +83,95 @@ impl RequestHandler for ClientHandler {
     }
 }
 
+/// Send `SIGKILL` to an owned Unix process group headed by `pid` (spawned with
+/// `Command::process_group(0)`).
+///
+/// Must be called strictly **before** reaping the direct child so the OS cannot have recycled
+/// `pid` or its process group ID.
+#[cfg(unix)]
+fn signal_owned_process_group_kill(pid: u32) {
+    // pid 0 and 1 would make `-PID` mean "my own group" or "every process I may signal".
+    if pid <= 1 {
+        return;
+    }
+    let target = format!("-{pid}");
+    // `--` is load-bearing: without it, `kill` implementations can parse `-PID` as an option flag.
+    let result = std::process::Command::new("kill")
+        .args(["-s", "KILL", "--", &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let status = match result {
+        Ok(status) => Ok(status),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::process::Command::new("/bin/kill")
+                .args(["-s", "KILL", "--", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        }
+        Err(err) => Err(err),
+    };
+    // Nonzero exit when the process group already exited is an ordinary race, not a failure.
+    if let Err(err) = status {
+        tracing::warn!(pid, error = %err, "failed to invoke kill for ACP agent process group");
+    }
+}
+
+/// RAII wrapper around a spawned ACP agent [`Child`] placed in its own Unix process group
+/// (`process_group(0)`). Tears down the entire owned process group before reaping the direct
+/// child so neither an explicit [`Self::kill`] nor dropping a cancelled future can orphan
+/// grandchild processes spawned by the external agent.
+struct OwnedProcessGroupChild {
+    child: Child,
+}
+
+impl OwnedProcessGroupChild {
+    fn new(child: Child) -> Self {
+        OwnedProcessGroupChild { child }
+    }
+
+    async fn kill(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            // Signal the dedicated process group strictly BEFORE reaping `self.child` so the OS
+            // cannot recycle the PID/PGID in between (even if the direct child already became an
+            // unreaped zombie while a grandchild is still alive).
+            signal_owned_process_group_kill(pid);
+        }
+        if let Err(e) = self.child.kill().await {
+            tracing::warn!(error = %e, "failed to kill ACP agent child process");
+        }
+    }
+}
+
+impl Drop for OwnedProcessGroupChild {
+    fn drop(&mut self) {
+        if let Some(pid) = self.child.id() {
+            #[cfg(unix)]
+            signal_owned_process_group_kill(pid);
+            #[cfg(not(unix))]
+            let _ = pid;
+            let _ = self.child.start_kill();
+            let _ = self.child.try_wait();
+        }
+    }
+}
+
 /// A live connection to one external ACP agent, either a spawned subprocess (the real usage,
 /// [`AcpClient::spawn`]) or an arbitrary reader/writer pair (used by this crate's own
 /// multiplexing integration test — [`AcpClient::connect`] — to exercise the exact same request/
 /// permission-callback logic without a real agent binary).
 pub struct AcpClient {
+    // Declared first so dropping `AcpClient` tears down the owned process group before closing
+    // stdio pipes or aborting the reader task.
+    child: Option<OwnedProcessGroupChild>,
     connection: Connection<Box<dyn AsyncWrite + Unpin + Send>>,
     handler: Arc<ClientHandler>,
     cwd: PathBuf,
     timeout: Duration,
-    child: Option<Child>,
 }
 
 impl AcpClient {
@@ -102,7 +181,7 @@ impl AcpClient {
         authority: Authority,
         cwd: PathBuf,
         timeout: Duration,
-        child: Option<Child>,
+        child: Option<OwnedProcessGroupChild>,
     ) -> Self {
         let handler = Arc::new(ClientHandler {
             authority,
@@ -112,11 +191,11 @@ impl AcpClient {
         let boxed_writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(writer);
         let connection = Connection::spawn(reader, boxed_writer, handler.clone());
         AcpClient {
+            child,
             connection,
             handler,
             cwd,
             timeout,
-            child,
         }
     }
 
@@ -143,19 +222,19 @@ impl AcpClient {
             // are the only debugging signal available when it misbehaves, and this crate does
             // not (yet) capture/attach them as evidence.
             .stderr(Stdio::inherit())
-            // Belt-and-suspenders alongside `AcpClient::kill`'s explicit, unconditional kill on
-            // every path through `AcpExecutor::execute`: `tokio::process::Child` orphans (does
-            // not kill) its child on drop by default, so a panic between `spawn` and the first
-            // `kill()` call, or an early `?` return before a `Child` is even wrapped in an
-            // `AcpClient` (e.g. `child.stdin.take()` returning `None` just below), would
-            // otherwise leak a live subprocess.
+            // Belt-and-suspenders alongside `OwnedProcessGroupChild` and `AcpClient::kill`:
+            // `tokio::process::Child` orphans (does not kill) its child on drop by default.
             .kill_on_drop(true);
-        let mut child = cmd.spawn()?;
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = OwnedProcessGroupChild::new(cmd.spawn()?);
         let stdin = child
+            .child
             .stdin
             .take()
             .ok_or_else(|| AcpError::InvalidConfig("child stdin was not piped".to_string()))?;
         let stdout = child
+            .child
             .stdout
             .take()
             .ok_or_else(|| AcpError::InvalidConfig("child stdout was not piped".to_string()))?;
@@ -272,9 +351,7 @@ impl AcpClient {
     /// was driving it.
     pub async fn kill(&mut self) {
         if let Some(child) = &mut self.child {
-            if let Err(e) = child.kill().await {
-                tracing::warn!(error = %e, "failed to kill ACP agent child process");
-            }
+            child.kill().await;
         }
     }
 }
@@ -417,5 +494,125 @@ mod tests {
             .handle_notification(methods::SESSION_UPDATE, json!("not an object"))
             .await;
         assert!(handler.transcript.lock().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: u32) -> bool {
+        if pid <= 1 {
+            return false;
+        }
+        std::process::Command::new("kill")
+            .args(["-0", "--", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    struct TestPidGuard(Vec<u32>);
+
+    #[cfg(unix)]
+    impl Drop for TestPidGuard {
+        fn drop(&mut self) {
+            for &pid in &self.0 {
+                if pid > 1 && pid_is_alive(pid) {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-s", "KILL", "--", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn spawn_shell_with_grandchild(marker: &Path) -> (AcpClient, u32, u32, TestPidGuard) {
+        let tmp_marker = marker.with_extension("tmp");
+        let script = format!(
+            "sleep 60 </dev/null >/dev/null 2>&1 & gpid=$!; printf '%s %s\\n' \"$$\" \"$gpid\" > '{}'; mv '{}' '{}'; wait \"$gpid\"",
+            tmp_marker.display(),
+            tmp_marker.display(),
+            marker.display()
+        );
+        let cmd = vec!["/bin/sh".to_string(), "-c".to_string(), script];
+        let cwd = marker.parent().unwrap();
+        let client = AcpClient::spawn(&cmd, cwd, Authority::none(), Duration::from_secs(5))
+            .await
+            .expect("spawn shell fixture");
+
+        let (child_pid, grand_pid) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(marker) {
+                    let mut parts = raw.split_whitespace();
+                    if let (Some(c), Some(g)) = (
+                        parts.next().and_then(|s| s.parse::<u32>().ok()),
+                        parts.next().and_then(|s| s.parse::<u32>().ok()),
+                    ) {
+                        break (c, g);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("shell fixture should write child and grandchild pids");
+
+        let guard = TestPidGuard(vec![child_pid, grand_pid]);
+        assert!(
+            pid_is_alive(child_pid),
+            "direct child {child_pid} should be alive"
+        );
+        assert!(
+            pid_is_alive(grand_pid),
+            "grandchild {grand_pid} should be alive"
+        );
+        (client, child_pid, grand_pid, guard)
+    }
+
+    #[cfg(unix)]
+    async fn assert_pids_dead(child_pid: u32, grand_pid: u32) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !pid_is_alive(child_pid) && !pid_is_alive(grand_pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "expected both child ({child_pid}, alive={}) and grandchild ({grand_pid}, alive={}) to be dead",
+                pid_is_alive(child_pid),
+                pid_is_alive(grand_pid)
+            )
+        });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_acp_client_kills_child_and_grandchild_process_group() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("pids.txt");
+        let (client, child_pid, grand_pid, _guard) = spawn_shell_with_grandchild(&marker).await;
+
+        drop(client);
+        assert_pids_dead(child_pid, grand_pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn killing_acp_client_kills_child_and_grandchild_process_group() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("pids.txt");
+        let (mut client, child_pid, grand_pid, _guard) = spawn_shell_with_grandchild(&marker).await;
+
+        client.kill().await;
+        assert_pids_dead(child_pid, grand_pid).await;
     }
 }

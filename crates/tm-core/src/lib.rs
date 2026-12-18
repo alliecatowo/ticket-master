@@ -39,6 +39,7 @@ pub mod lease;
 pub mod machine;
 pub mod materialize;
 pub mod milestone;
+pub mod review;
 pub mod schema;
 pub mod store;
 pub mod ticket;
