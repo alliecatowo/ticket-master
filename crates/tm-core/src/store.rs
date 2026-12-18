@@ -1110,6 +1110,16 @@ impl Store {
                 "Submitting a ticket needs at least one piece of evidence; store a result with artifact.store and attach its returned artifact ID",
             ));
         }
+        // Keep the first occurrence of each artifact so repeated IDs neither duplicate the
+        // payload list nor emit duplicate evidence events.
+        let mut seen = std::collections::HashSet::with_capacity(evidence.len());
+        let mut unique: Vec<ArtifactId> = Vec::with_capacity(evidence.len());
+        for artifact in evidence {
+            if seen.insert(artifact.clone()) {
+                unique.push(artifact);
+            }
+        }
+        let evidence = unique;
         let ticket = ticket.clone();
         self.run_command(move |view| {
             let t = view
@@ -5518,6 +5528,96 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, TmError::NotFound { .. }));
+    }
+
+    #[test]
+    fn submit_dedupes_repeated_evidence_artifacts_and_stays_atomic_on_missing() {
+        let (_dir, store) = open_store();
+        let ticket_id = create_root_ticket(&store);
+        let worker: ParticipantId = "agent:builtin/worker".parse().unwrap();
+        store.activate(&ticket_id, actor()).expect("activate");
+        store
+            .acquire_lease(
+                &ticket_id,
+                worker.clone(),
+                Authority::none(),
+                vec![],
+                60,
+                actor(),
+            )
+            .expect("acquire lease");
+        store
+            .transition(&ticket_id, Trigger::WorkStarted, worker.clone())
+            .expect("work started");
+        let store_art = |body: &[u8]| {
+            let events = store
+                .store_artifact(
+                    ArtifactKind::Report,
+                    "text/plain".into(),
+                    body.to_vec(),
+                    serde_json::json!({}),
+                    Some(ticket_id.clone()),
+                    worker.clone(),
+                )
+                .expect("store_artifact");
+            ArtifactId::new(events[0].subject.as_str()).expect("artifact id")
+        };
+        let a = store_art(b"report a");
+        let b = store_art(b"report b");
+
+        // A missing artifact anywhere in the list rejects without writing anything.
+        let bogus = ArtifactId::new("ART-000000000000").unwrap();
+        let before = store
+            .events_for_subject(&ticket_id.clone().into())
+            .expect("events")
+            .len();
+        let err = store
+            .submit(
+                &ticket_id,
+                "done".into(),
+                vec![a.clone(), bogus.clone(), a.clone()],
+                worker.clone(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, TmError::NotFound { .. }));
+        let after = store
+            .events_for_subject(&ticket_id.clone().into())
+            .expect("events")
+            .len();
+        assert_eq!(before, after);
+
+        store
+            .submit(
+                &ticket_id,
+                "done".into(),
+                vec![a.clone(), b.clone(), a.clone()],
+                worker.clone(),
+            )
+            .expect("submit");
+        let events = store
+            .events_for_subject(&ticket_id.clone().into())
+            .expect("events");
+        let submitted = events
+            .iter()
+            .skip(before)
+            .filter(|e| format!("{:?}", e.payload).contains("evidence_attached"))
+            .count();
+        assert_eq!(submitted, 2, "one evidence event per distinct artifact");
+        let payload_evidence = events
+            .iter()
+            .skip(before)
+            .find_map(|e| e.payload.as_ticket_submitted())
+            .expect("ticket.submitted event")
+            .evidence
+            .clone();
+        assert_eq!(payload_evidence, Some(vec![a.clone(), b.clone()]));
+        let view = store.view().expect("view");
+        let rows = view
+            .evidence
+            .iter()
+            .filter(|ev| ev.ticket == ticket_id)
+            .count();
+        assert_eq!(rows, 2);
     }
 
     #[test]
