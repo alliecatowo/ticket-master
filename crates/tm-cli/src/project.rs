@@ -318,8 +318,10 @@ pub fn open_at(root: &Path, state_dir: &Path, scope: Scope) -> tm_types::Result<
     // `tm_core::Store` exposes no accessor for its internal id source, so this restores an
     // equivalent one from the same high-water marks `Store::open_at` itself just read, for the
     // collaborators (scheduler, server) that need to mint ids outside a `Store` command.
+    // Production reopenings seed hex identifiers (leases, artifacts, participants) from OS
+    // entropy so restarted processes never collide with persisted seed-0 IDs.
     let counters = store.view()?.counters.clone();
-    let ids: Arc<dyn IdSource> = Arc::new(CounterIds::with_counters(counters, 0));
+    let ids: Arc<dyn IdSource> = Arc::new(CounterIds::with_production_entropy(counters));
     let actor = resolve_actor()?;
     Ok(Project {
         root: root.to_path_buf(),

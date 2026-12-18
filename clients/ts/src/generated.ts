@@ -39,10 +39,12 @@ export interface TransitionRequest {
   "accept"?: {
   "note"?: string;
   "actor": ParticipantId;
+  "expected_submission_seq"?: number;
 };
   "reject"?: {
   "reason": string;
   "actor": ParticipantId;
+  "expected_submission_seq"?: number;
 };
   "retry"?: {
   "guidance"?: string;

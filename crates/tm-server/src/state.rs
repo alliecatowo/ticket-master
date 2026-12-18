@@ -108,6 +108,10 @@ pub struct AppState {
     /// The harness epoch registry backing `GET /harness`. `None` when unwired, same convention
     /// as `providers`.
     pub harness: Option<Arc<tm_harness::EpochRegistry>>,
+    /// Broadcast shutdown flag observed by the event poller, open SSE streams, and pending
+    /// approval waiters. Held as a `watch::Sender<bool>` (cheaply cloneable) so every clone of
+    /// `AppState` shares the same shutdown signal.
+    pub(crate) shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 impl AppState {
@@ -129,6 +133,7 @@ impl AppState {
         )?);
         let db_path = config.state_dir.join("project.db");
         let events = Arc::new(EventLog::open_with_clock(&db_path, clock.clone())?);
+        let (shutdown, _shutdown_rx) = tokio::sync::watch::channel(false);
         Ok(AppState {
             store,
             events,
@@ -141,48 +146,98 @@ impl AppState {
             ids,
             providers: None,
             harness: None,
+            shutdown,
         })
+    }
+
+    /// Signal that the server is shutting down.
+    ///
+    /// Idempotent: every active subscriber (the broadcast poller, open SSE streams, and pending
+    /// approval waiters) wakes immediately, and any subscriber created afterward observes `true`
+    /// right away via [`tokio::sync::watch::Receiver::wait_for`] or [`Self::is_shutting_down`].
+    pub fn signal_shutdown(&self) {
+        self.shutdown.send_if_modified(|stopped| {
+            if *stopped {
+                false
+            } else {
+                *stopped = true;
+                true
+            }
+        });
+    }
+
+    /// Subscribe to the server's shutdown signal.
+    ///
+    /// Callers should await `rx.wait_for(|&stopped| stopped)` rather than bare `rx.changed()` so
+    /// a shutdown signaled before subscribing is never missed.
+    pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    /// True once [`Self::signal_shutdown`] has been called on this server state.
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown.borrow()
     }
 
     /// Spawn the background task that turns `store`'s commits into `broadcaster` publishes.
     ///
     /// # Invariant
-    /// Must never drop or duplicate an event: the poller tracks `last_seq` starting from
-    /// `events.head()` at spawn time, and on each tick calls
-    /// `events.read_from(last_seq + 1, page_size)`, publishing each event to `broadcaster` in
-    /// `seq` order and advancing `last_seq` to the last one published, before sleeping
-    /// `config.broadcast_poll_interval`. Runs until `self` (specifically `events`) is dropped;
-    /// callers keep the returned `JoinHandle` only to abort it on shutdown.
+    /// Must never drop or duplicate an event: the poller captures `events.head()` synchronously
+    /// before spawning so any event committed after `spawn_broadcast_poller()` returns is
+    /// guaranteed to be observed. On each tick it drains consecutive full pages via
+    /// `events.read_from(last_seq + 1, page_size)` (with `page_size >= 1`), publishing each event
+    /// to `broadcaster` in `seq` order and advancing `last_seq` to the last one published, before
+    /// sleeping `config.broadcast_poll_interval`. Exits cleanly as soon as [`Self::signal_shutdown`]
+    /// is called (even if called before the task starts or while draining/sleeping between polls).
     pub fn spawn_broadcast_poller(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let mut shutdown_rx = self.subscribe_shutdown();
+        if *shutdown_rx.borrow() {
+            return tokio::spawn(async {});
+        }
+        let mut last_seq = match self.events.head() {
+            Ok(head) => head,
+            Err(err) => {
+                tracing::warn!(
+                    "failed to read event log head on broadcast poller startup: {}",
+                    err
+                );
+                0
+            }
+        };
         let state = Arc::clone(self);
         tokio::spawn(async move {
-            let page_size = state.config.sse_replay_page_size;
+            let page_size = state.config.sse_replay_page_size.max(1);
             let poll_interval = state.config.broadcast_poll_interval;
-            let mut last_seq = match state.events.head() {
-                Ok(head) => head,
-                Err(e) => {
-                    tracing::warn!(
-                        "failed to read event log head on broadcast poller startup: {}",
-                        e
-                    );
-                    0
-                }
-            };
 
             loop {
-                match state.events.read_from(last_seq + 1, page_size) {
-                    Ok(events) => {
-                        for event in events {
-                            state.broadcaster.publish(&event);
-                            last_seq = event.seq;
-                        }
+                loop {
+                    if *shutdown_rx.borrow() {
+                        return;
                     }
-                    Err(e) => {
-                        tracing::warn!("broadcast poller read_from failed: {}", e);
+                    match state.events.read_from(last_seq + 1, page_size) {
+                        Ok(events) => {
+                            let count = events.len();
+                            for event in events {
+                                state.broadcaster.publish(&event);
+                                last_seq = event.seq;
+                            }
+                            if count < page_size {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                        Err(err) => {
+                            tracing::warn!("broadcast poller read_from failed: {}", err);
+                            break;
+                        }
                     }
                 }
 
-                tokio::time::sleep(poll_interval).await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.wait_for(|&stopped| stopped) => return,
+                    _ = tokio::time::sleep(poll_interval) => {}
+                }
             }
         })
     }
@@ -499,5 +554,234 @@ mod tests {
             workers: false,
         };
         assert!(config.requires_auth());
+    }
+
+    #[tokio::test]
+    async fn broadcast_poller_exits_promptly_on_signal_shutdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ServerConfig {
+            project_root: dir.path().to_path_buf(),
+            state_dir: dir.path().join(".tm"),
+            bind_addr: "127.0.0.1:0".parse().expect("loopback addr"),
+            token: None,
+            presence_ttl_seconds: 60,
+            broadcast_poll_interval: Duration::from_secs(60),
+            sse_replay_page_size: 100,
+            sse_keep_alive: Duration::from_secs(15),
+            workers: false,
+        };
+        let state = Arc::new(
+            AppState::open(
+                config,
+                Arc::new(tm_types::FixedClock::epoch()),
+                Arc::new(tm_types::CounterIds::new()),
+            )
+            .expect("open state"),
+        );
+
+        assert!(!state.is_shutting_down());
+        let poller = state.spawn_broadcast_poller();
+        tokio::task::yield_now().await;
+
+        state.signal_shutdown();
+        assert!(state.is_shutting_down());
+        // Calling signal_shutdown again is idempotent and late subscribers see true immediately.
+        state.signal_shutdown();
+        let mut late_rx = state.subscribe_shutdown();
+        tokio::time::timeout(Duration::from_secs(1), late_rx.wait_for(|&stopped| stopped))
+            .await
+            .expect("late subscriber should observe shutdown immediately")
+            .expect("sender still alive");
+
+        tokio::time::timeout(Duration::from_secs(1), poller)
+            .await
+            .expect("poller should exit promptly on shutdown without waiting for poll_interval")
+            .expect("poller should not panic");
+
+        // A poller spawned after shutdown is already signaled exits immediately too.
+        let late_poller = state.spawn_broadcast_poller();
+        tokio::time::timeout(Duration::from_secs(1), late_poller)
+            .await
+            .expect("poller spawned after shutdown should exit immediately")
+            .expect("late poller should not panic");
+    }
+
+    fn test_poller_draft() -> tm_events::EventDraft {
+        tm_events::EventDraft::new(
+            tm_types::ParticipantId::system(),
+            tm_types::Id::none(),
+            tm_events::Payload::SessionStarted(tm_events::payload::SessionStartedPayload {
+                session: tm_types::SessionId::new("S-1").expect("valid session id"),
+                participant: tm_types::ParticipantId::system(),
+            }),
+        )
+    }
+
+    async fn recv_n_events(
+        stream: &tm_events::EventStream,
+        expected: usize,
+        timeout: Duration,
+    ) -> Vec<tm_events::Event> {
+        tokio::time::timeout(timeout, async {
+            let mut got = Vec::with_capacity(expected);
+            while got.len() < expected {
+                if let Some(event) = stream.try_recv() {
+                    got.push(event);
+                } else {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            got
+        })
+        .await
+        .expect("timed out waiting for broadcast events")
+    }
+
+    #[tokio::test]
+    async fn broadcast_poller_delivers_events_appended_immediately_after_spawn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ServerConfig {
+            project_root: dir.path().to_path_buf(),
+            state_dir: dir.path().join(".tm"),
+            bind_addr: "127.0.0.1:0".parse().expect("loopback addr"),
+            token: None,
+            presence_ttl_seconds: 60,
+            broadcast_poll_interval: Duration::from_secs(60),
+            sse_replay_page_size: 100,
+            sse_keep_alive: Duration::from_secs(15),
+            workers: false,
+        };
+        let state = Arc::new(
+            AppState::open(
+                config,
+                Arc::new(tm_types::FixedClock::epoch()),
+                Arc::new(tm_types::CounterIds::new()),
+            )
+            .expect("open state"),
+        );
+
+        // Pre-spawn event should NOT be re-broadcast.
+        let pre = state
+            .events
+            .append(test_poller_draft())
+            .expect("append pre-spawn event");
+        assert_eq!(pre.seq, 1);
+
+        let sub = state.broadcaster.subscribe();
+        let poller = state.spawn_broadcast_poller();
+
+        // Synchronously append events before any `.await` (so the spawned task has not polled yet
+        // on this single-threaded runtime).
+        let appended = state
+            .events
+            .append_all(vec![
+                test_poller_draft(),
+                test_poller_draft(),
+                test_poller_draft(),
+            ])
+            .expect("append post-spawn events");
+        let expected_seqs: Vec<u64> = appended.iter().map(|e| e.seq).collect();
+        assert_eq!(expected_seqs, vec![2, 3, 4]);
+
+        let received = recv_n_events(&sub, 3, Duration::from_secs(2)).await;
+        let got_seqs: Vec<u64> = received.iter().map(|e| e.seq).collect();
+        assert_eq!(got_seqs, expected_seqs);
+
+        tokio::task::yield_now().await;
+        assert!(
+            sub.try_recv().is_none(),
+            "no unexpected extra events should be broadcast"
+        );
+
+        state.signal_shutdown();
+        tokio::time::timeout(Duration::from_secs(1), poller)
+            .await
+            .expect("poller should exit promptly on shutdown")
+            .expect("poller should not panic");
+    }
+
+    #[tokio::test]
+    async fn broadcast_poller_drains_multi_page_burst_within_single_tick() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Part 1: page_size = 2 with 60s poll_interval must still drain all 7 events within 2s.
+        let config = ServerConfig {
+            project_root: dir.path().to_path_buf(),
+            state_dir: dir.path().join(".tm-paged"),
+            bind_addr: "127.0.0.1:0".parse().expect("loopback addr"),
+            token: None,
+            presence_ttl_seconds: 60,
+            broadcast_poll_interval: Duration::from_secs(60),
+            sse_replay_page_size: 2,
+            sse_keep_alive: Duration::from_secs(15),
+            workers: false,
+        };
+        let state = Arc::new(
+            AppState::open(
+                config,
+                Arc::new(tm_types::FixedClock::epoch()),
+                Arc::new(tm_types::CounterIds::new()),
+            )
+            .expect("open state"),
+        );
+
+        let sub = state.broadcaster.subscribe();
+        let poller = state.spawn_broadcast_poller();
+        let drafts: Vec<_> = (0..7).map(|_| test_poller_draft()).collect();
+        state.events.append_all(drafts).expect("append burst");
+
+        let received = recv_n_events(&sub, 7, Duration::from_secs(2)).await;
+        let got_seqs: Vec<u64> = received.iter().map(|e| e.seq).collect();
+        assert_eq!(got_seqs, (1..=7).collect::<Vec<u64>>());
+
+        tokio::task::yield_now().await;
+        assert!(sub.try_recv().is_none(), "no duplicate events expected");
+
+        state.signal_shutdown();
+        tokio::time::timeout(Duration::from_secs(1), poller)
+            .await
+            .expect("poller should exit promptly on shutdown")
+            .expect("poller should not panic");
+
+        // Part 2: page_size = 0 must clamp cleanly to 1 and still drain all events within 2s.
+        let zero_config = ServerConfig {
+            project_root: dir.path().to_path_buf(),
+            state_dir: dir.path().join(".tm-zero"),
+            bind_addr: "127.0.0.1:0".parse().expect("loopback addr"),
+            token: None,
+            presence_ttl_seconds: 60,
+            broadcast_poll_interval: Duration::from_secs(60),
+            sse_replay_page_size: 0,
+            sse_keep_alive: Duration::from_secs(15),
+            workers: false,
+        };
+        let zero_state = Arc::new(
+            AppState::open(
+                zero_config,
+                Arc::new(tm_types::FixedClock::epoch()),
+                Arc::new(tm_types::CounterIds::new()),
+            )
+            .expect("open zero-page state"),
+        );
+        let zero_sub = zero_state.broadcaster.subscribe();
+        let zero_poller = zero_state.spawn_broadcast_poller();
+        zero_state
+            .events
+            .append_all(vec![
+                test_poller_draft(),
+                test_poller_draft(),
+                test_poller_draft(),
+            ])
+            .expect("append burst with page_size=0");
+
+        let zero_received = recv_n_events(&zero_sub, 3, Duration::from_secs(2)).await;
+        let zero_seqs: Vec<u64> = zero_received.iter().map(|e| e.seq).collect();
+        assert_eq!(zero_seqs, vec![1, 2, 3]);
+
+        zero_state.signal_shutdown();
+        tokio::time::timeout(Duration::from_secs(1), zero_poller)
+            .await
+            .expect("zero-page poller should exit promptly on shutdown")
+            .expect("zero-page poller should not panic");
     }
 }

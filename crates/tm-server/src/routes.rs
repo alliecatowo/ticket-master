@@ -68,6 +68,7 @@ pub fn router_with_timeout(state: AppState, timeout: std::time::Duration) -> Rou
         .route("/tickets", get(list_tickets).post(create_ticket))
         .route("/tickets/{id}", get(get_ticket).patch(update_ticket))
         .route("/tickets/{id}/events", get(ticket_events))
+        .route("/tickets/{id}/review", get(get_ticket_review))
         .route("/tickets/{id}/transition", post(transition_ticket))
         .route("/tickets/{id}/lease", post(acquire_lease))
         .route("/tickets/{id}/evidence", post(attach_evidence))
@@ -536,11 +537,17 @@ enum TransitionRequest {
     Accept {
         #[serde(default)]
         note: Option<String>,
+        /// Optional submission sequence from GET /tickets/{id}/review.
+        #[serde(default)]
+        expected_submission_seq: Option<u64>,
         actor: ParticipantId,
     },
     /// A human sends submitted work back with a reason (`tm ticket reject`).
     Reject {
         reason: String,
+        /// Optional submission sequence from GET /tickets/{id}/review.
+        #[serde(default)]
+        expected_submission_seq: Option<u64>,
         actor: ParticipantId,
     },
     /// A human sends an escalated ticket back to work (`tm ticket retry`).
@@ -689,8 +696,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn get_state(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
-    let view = state.store.view()?;
-    let head = state.events.head()?;
+    let (view, head) = state.store.view_with_head()?;
     Ok(Json(json!({
         "head": head,
         "workers": state.config.workers,
@@ -760,6 +766,11 @@ async fn get_schema() -> Json<Value> {
                         "required": ["actor"],
                         "properties": {
                             "note": {"type": "string"},
+                            "expected_submission_seq": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "Submission sequence from the ticket review endpoint; a superseded sequence returns 409"
+                            },
                             "actor": {"$ref": "#/definitions/ParticipantId"}
                         }
                     },
@@ -769,6 +780,11 @@ async fn get_schema() -> Json<Value> {
                         "required": ["reason", "actor"],
                         "properties": {
                             "reason": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "expected_submission_seq": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "Submission sequence from the ticket review endpoint; a superseded sequence returns 409"
+                            },
                             "actor": {"$ref": "#/definitions/ParticipantId"}
                         }
                     },
@@ -855,6 +871,19 @@ async fn get_ticket(
     Ok(Json(ticket))
 }
 
+async fn get_ticket_review(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<TicketId>,
+) -> Result<Json<Value>, ServerError> {
+    let (view, events) = state.store.view_with_events()?;
+    let ticket = view
+        .tickets
+        .get(&id)
+        .ok_or_else(|| TmError::not_found("ticket", &id))?;
+    let submission = tm_core::review::Submission::latest(&events, &id);
+    Ok(Json(json!({ "ticket": ticket, "submission": submission })))
+}
+
 async fn update_ticket(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<TicketId>,
@@ -902,13 +931,25 @@ async fn transition_ticket(
         TransitionRequest::Close { reason, actor } => state.store.close(&id, reason, actor)?,
         TransitionRequest::Cancel { reason, actor } => state.store.cancel(&id, reason, actor)?,
         TransitionRequest::Reopen { reason, actor } => state.store.reopen(&id, reason, actor)?,
-        TransitionRequest::Accept { note, actor } => state.store.accept(&id, note, actor)?,
-        TransitionRequest::Reject { reason, actor } => {
+        TransitionRequest::Accept {
+            note,
+            actor,
+            expected_submission_seq,
+        } => state
+            .store
+            .accept_submission(&id, note, actor, expected_submission_seq)?,
+        TransitionRequest::Reject {
+            reason,
+            actor,
+            expected_submission_seq,
+        } => {
             // `Store::reject` refuses a blank reason itself; checking the same rule here first
             // lets a malformed body answer 400 rather than 409.
             tm_core::store::rejection_reason(&id, &reason)
                 .map_err(|e| ServerError::BadRequest(e.to_string()))?;
-            state.store.reject(&id, reason, actor)?
+            state
+                .store
+                .reject_submission(&id, reason, actor, expected_submission_seq)?
         }
         TransitionRequest::Retry { guidance, actor } => state.store.retry(&id, guidance, actor)?,
         TransitionRequest::Fail {
@@ -1193,11 +1234,17 @@ async fn create_approval(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<CreateApprovalRequest>,
 ) -> Result<Json<Value>, ServerError> {
+    if state.is_shutting_down() {
+        return Err(ServerError::ApprovalFailed(
+            "server is shutting down".to_string(),
+        ));
+    }
     if state.approvals.pending().len() >= MAX_PENDING_APPROVALS {
         return Err(ServerError::TooMany(format!(
             "{MAX_PENDING_APPROVALS} approvals are already waiting for a decision."
         )));
     }
+    let mut shutdown_rx = state.subscribe_shutdown();
     let id = format!("AP-{}", state.ids.random_hex(12));
     let request = ApprovalRequest {
         id: id.clone(),
@@ -1208,10 +1255,17 @@ async fn create_approval(
         requested_at: state.clock.now(),
     };
     let waiter = state.approvals.open(request);
-    let decision = waiter
-        .wait()
-        .await
-        .map_err(|e| ServerError::ApprovalFailed(e.to_string()))?;
+    let decision = tokio::select! {
+        biased;
+        _ = async { let _ = shutdown_rx.wait_for(|&stopped| stopped).await; } => {
+            return Err(ServerError::ApprovalFailed(
+                "server is shutting down".to_string(),
+            ));
+        }
+        result = waiter.wait() => {
+            result.map_err(|e| ServerError::ApprovalFailed(e.to_string()))?
+        }
+    };
     Ok(Json(
         json!({"id": id, "decision": approval_decision_json(&decision)}),
     ))
@@ -1399,8 +1453,7 @@ async fn get_harness(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn get_metrics(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
-    let view = state.store.view()?;
-    let head = state.events.head()?;
+    let (view, head) = state.store.view_with_head()?;
     let mut by_state: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for ticket in view.tickets.values() {
         *by_state
@@ -1901,6 +1954,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_decisions_cannot_apply_to_a_resubmission() {
+        let (_dir, state) = test_state();
+        let mut body = create_ticket_body();
+        body.budget = Budget::unlimited();
+        let (_, Json(created)) = create_ticket(State(state.clone()), body)
+            .await
+            .expect("create");
+        let id = TicketId::new(created["ticket"]["id"].as_str().unwrap()).expect("ticket id");
+        state.store.activate(&id, actor()).expect("activate");
+        let operator = ParticipantId::new(crate::auth::OPERATOR_PARTICIPANT).expect("operator ID");
+        let store_report = |summary: &str| {
+            let events = state
+                .store
+                .store_artifact(
+                    tm_core::ArtifactKind::Report,
+                    "text/plain".into(),
+                    summary.as_bytes().to_vec(),
+                    json!({}),
+                    Some(id.clone()),
+                    actor(),
+                )
+                .expect("store evidence");
+            events[0]
+                .payload
+                .as_artifact_created()
+                .expect("stored")
+                .artifact
+                .clone()
+        };
+        let submit = |summary: &str| {
+            state
+                .store
+                .acquire_lease(&id, actor(), Authority::none(), vec![], 60, actor())
+                .expect("lease");
+            state
+                .store
+                .transition(&id, Trigger::WorkStarted, actor())
+                .expect("start work");
+            let artifact = store_report(summary);
+            state
+                .store
+                .submit(
+                    &id,
+                    summary.to_owned(),
+                    vec![artifact.clone()],
+                    operator.clone(),
+                )
+                .expect("submit");
+            artifact
+        };
+
+        let token = state.credentials.operator_token().to_string();
+        let addr = spawn_router(state.clone()).await;
+        let client = reqwest::Client::new();
+        let review = || {
+            client
+                .get(format!("http://{addr}/tickets/{id}/review"))
+                .bearer_auth(&token)
+        };
+        let decide = |body: Value| {
+            client
+                .post(format!("http://{addr}/tickets/{id}/transition"))
+                .bearer_auth(&token)
+                .json(&body)
+        };
+
+        let artifact_a = submit("first candidate");
+        let first: Value = review()
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let seq_a = first["submission"]["seq"]
+            .as_u64()
+            .expect("submission sequence");
+        assert_eq!(first["submission"]["summary"], "first candidate");
+        assert_eq!(
+            first["submission"]["evidence"][0]["artifact"],
+            artifact_a.as_str()
+        );
+        decide(json!({"reject": {"reason": "revise", "actor": "human:owner", "expected_submission_seq": seq_a}}))
+            .send().await.unwrap().error_for_status().expect("reject reviewed A");
+
+        let separate_report = store_report("an independent review artifact");
+        let artifact_b = submit("revised candidate");
+        client
+            .post(format!("http://{addr}/tickets/{id}/evidence"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "actor": operator,
+                "artifact": separate_report,
+                "kind": "review",
+                "summary": "submission evidence",
+            }))
+            .send()
+            .await
+            .expect("attach report immediately after the submission")
+            .error_for_status()
+            .expect("attach report");
+
+        let before = state
+            .store
+            .event_count_for(&id.clone().into())
+            .expect("event count");
+        for stale in [
+            json!({"accept": {"actor": "human:owner", "expected_submission_seq": seq_a}}),
+            json!({"reject": {"reason": "stale", "actor": "human:owner", "expected_submission_seq": seq_a}}),
+        ] {
+            let response = decide(stale).send().await.expect("decision request");
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+        assert_eq!(
+            state
+                .store
+                .event_count_for(&id.clone().into())
+                .expect("event count"),
+            before
+        );
+        let second: Value = review()
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(second["ticket"]["state"], "submitted");
+        assert_eq!(second["submission"]["summary"], "revised candidate");
+        let evidence = second["submission"]["evidence"]
+            .as_array()
+            .expect("current evidence");
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0]["artifact"], artifact_b.as_str());
+        assert_ne!(artifact_a, artifact_b);
+
+        let seq_b = second["submission"]["seq"]
+            .as_u64()
+            .expect("submission sequence");
+        assert!(seq_b > seq_a);
+        decide(json!({"accept": {"actor": "human:owner", "expected_submission_seq": seq_b}}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .expect("accept reviewed B");
+        assert_eq!(
+            state.store.view().expect("view").tickets[&id].state,
+            TicketState::Closed
+        );
+    }
+
+    #[tokio::test]
     async fn transition_on_missing_ticket_is_not_found() {
         let (_dir, state) = test_state();
         let missing = TicketId::new("T-999").expect("valid shape");
@@ -2247,6 +2457,71 @@ mod tests {
         let opened = handle.await.expect("task join").expect("create_approval");
         let Json(opened_body) = opened;
         assert_eq!(opened_body["decision"]["approve"]["note"], "looks safe");
+    }
+
+    #[tokio::test]
+    async fn pending_approval_unblocks_cleanly_on_shutdown() {
+        let (_dir, state) = test_state();
+        let opener_state = state.clone();
+        let handle = tokio::spawn(async move {
+            create_approval(
+                State(opener_state),
+                ApiJson(CreateApprovalRequest {
+                    ticket: None,
+                    requested_by: actor(),
+                    subject: "pending during shutdown".to_string(),
+                    detail: "must unblock when server stops".to_string(),
+                }),
+            )
+            .await
+        });
+
+        let mut pending = Vec::new();
+        for _ in 0..50 {
+            let Json(list) = list_approvals(State(state.clone())).await;
+            pending = list.as_array().expect("array").clone();
+            if !pending.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pending.len(), 1);
+
+        state.signal_shutdown();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("pending approval should unblock promptly on shutdown")
+            .expect("task join")
+            .expect_err("shutdown should fail pending approval");
+        match &err {
+            ServerError::ApprovalFailed(msg) => {
+                assert!(
+                    msg.contains("server is shutting down"),
+                    "unexpected message: {msg}"
+                );
+            }
+            other => panic!("expected ApprovalFailed, got {other:?}"),
+        }
+        assert_eq!(status_of(err), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // An approval opened after shutdown is already signaled fails immediately without blocking.
+        let late_err = tokio::time::timeout(
+            Duration::from_secs(1),
+            create_approval(
+                State(state),
+                ApiJson(CreateApprovalRequest {
+                    ticket: None,
+                    requested_by: actor(),
+                    subject: "late approval".to_string(),
+                    detail: "already shutting down".to_string(),
+                }),
+            ),
+        )
+        .await
+        .expect("late approval should not block")
+        .expect_err("late approval should error");
+        assert!(matches!(late_err, ServerError::ApprovalFailed(_)));
     }
 
     #[tokio::test]

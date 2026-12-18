@@ -8,7 +8,7 @@
 //! by role; the harness capacity cap is folded into the project ceiling check since it is a
 //! share *of* that same capacity, not an independent resource.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tm_core::ticket::{Ticket, TicketKind, TicketState};
 use tm_core::view::SchedulerView;
@@ -88,6 +88,17 @@ impl AdmissionGate {
     /// an in-progress command, only ticket state), so it is supplied by the caller from whatever
     /// live-command tracking the driver maintains.
     pub fn from_view(view: &SchedulerView, commands_in_flight: u32) -> Self {
+        Self::from_view_excluding(view, commands_in_flight, &BTreeSet::new())
+    }
+
+    /// Like [`Self::from_view`], but excludes any ticket id in `excluded` from the in-flight
+    /// counts. Used by [`crate::plan::plan`] so tickets whose leases expired in Phase 1 free
+    /// their project, parent, and harness capacity immediately within the same planning pass.
+    pub fn from_view_excluding(
+        view: &SchedulerView,
+        commands_in_flight: u32,
+        excluded: &BTreeSet<TicketId>,
+    ) -> Self {
         let mut gate = AdmissionGate {
             project_in_flight: 0,
             parent_in_flight: BTreeMap::new(),
@@ -96,6 +107,9 @@ impl AdmissionGate {
         };
 
         for ticket in view.tickets.values() {
+            if excluded.contains(&ticket.id) {
+                continue;
+            }
             if matches!(ticket.state, TicketState::Leased | TicketState::Running) {
                 gate.project_in_flight += 1;
                 if let Some(parent) = &ticket.parent {
@@ -850,5 +864,29 @@ mod tests {
         let share = gate.harness_share_after_admitting();
         // (2+1) / (8+1) = 3/9 = 0.333...
         assert!((share - (3.0 / 9.0)).abs() < 0.0001);
+    }
+
+    #[test]
+    fn from_view_excluding_omits_expired_in_flight_tickets_from_all_counts() {
+        let mut view = empty_view();
+        let parent_id = TicketId::new("T-1").expect("valid id");
+        let mut expired_harness = test_ticket("T-2", TicketKind::Harness);
+        expired_harness.state = TicketState::Running;
+        expired_harness.parent = Some(parent_id.clone());
+
+        let mut active_work = test_ticket("T-3", TicketKind::Work);
+        active_work.state = TicketState::Leased;
+        active_work.parent = Some(parent_id.clone());
+
+        view.tickets
+            .insert(expired_harness.id.clone(), expired_harness.clone());
+        view.tickets.insert(active_work.id.clone(), active_work);
+
+        let excluded: BTreeSet<TicketId> = [expired_harness.id].into_iter().collect();
+        let gate = AdmissionGate::from_view_excluding(&view, 2, &excluded);
+        assert_eq!(gate.project_in_flight, 1);
+        assert_eq!(gate.parent_in_flight.get(&parent_id), Some(&1));
+        assert_eq!(gate.harness_in_flight, 0);
+        assert_eq!(gate.commands_in_flight, 2);
     }
 }

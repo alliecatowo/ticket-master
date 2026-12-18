@@ -68,7 +68,7 @@ describe("subscribeToEvents reconnect", () => {
     const controller = new AbortController();
     let iterations = 0;
     for await (const event of subscribeToEvents(0, {
-      baseUrl: "http://127.0.0.1:4173",
+      baseUrl: "http://127.0.0.1:4173/proxy/ticketmaster/",
       fetch: fetchMock as unknown as typeof fetch,
       sleep: fakeSleep,
       signal: controller.signal,
@@ -90,6 +90,7 @@ describe("subscribeToEvents reconnect", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     // The reconnect resumes from the last admitted seq (2), both as the `from` query param the
     // server actually implements and as `Last-Event-ID` for forward compatibility.
+    expect(new URL(urls[1]).pathname).toBe("/proxy/ticketmaster/events");
     expect(urls[1]).toContain("from=2");
     expect(headersSeen[1]?.["Last-Event-ID"]).toBe("2");
   });
