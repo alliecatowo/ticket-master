@@ -113,6 +113,7 @@ impl Clock for FixedClock {
 pub struct CounterIds {
     counters: Mutex<BTreeMap<String, u64>>,
     rng: Mutex<StdRng>,
+    artifact_entropy: bool,
 }
 
 /// A [`CounterIds`] seeded deterministically; the conventional choice in tests.
@@ -129,6 +130,7 @@ impl CounterIds {
         CounterIds {
             counters: Mutex::new(BTreeMap::new()),
             rng: Mutex::new(StdRng::seed_from_u64(seed)),
+            artifact_entropy: false,
         }
     }
 
@@ -137,6 +139,32 @@ impl CounterIds {
         CounterIds {
             counters: Mutex::new(counters),
             rng: Mutex::new(StdRng::seed_from_u64(seed)),
+            artifact_entropy: false,
+        }
+    }
+
+    /// Restore production counters and mint artifact identifiers independently across reopenings.
+    /// Other identifier kinds continue to use the existing restored counters and seeded stream.
+    pub fn with_artifact_entropy(counters: BTreeMap<String, u64>) -> Self {
+        Self {
+            artifact_entropy: true,
+            ..Self::with_counters(counters, 0)
+        }
+    }
+
+    /// Restore production counters and seed hex identifier generation from OS entropy.
+    ///
+    /// Unlike [`CounterIds::with_counters`] (fixed seed) and
+    /// [`CounterIds::with_artifact_entropy`] (OS entropy for artifacts only), this seeds the
+    /// internal RNG from OS entropy as well so `Artifact`, `Lease`, `Participant`, and
+    /// `random_hex` identifiers do not collide across process restarts while numeric counters stay
+    /// monotonic.
+    pub fn with_production_entropy(counters: BTreeMap<String, u64>) -> Self {
+        let seed = rand::rng().random::<u64>();
+        CounterIds {
+            counters: Mutex::new(counters),
+            rng: Mutex::new(StdRng::seed_from_u64(seed)),
+            artifact_entropy: true,
         }
     }
 
@@ -184,7 +212,12 @@ impl IdSource for CounterIds {
     fn next(&self, kind: IdKind) -> Id {
         match kind {
             IdKind::Artifact | IdKind::Lease => {
-                Id::new(format!("{}{}", kind.prefix(), self.random_hex(12)))
+                // Advance the seeded stream as before so later lease IDs are unchanged.
+                let mut suffix = self.random_hex(12);
+                if kind == IdKind::Artifact && self.artifact_entropy {
+                    suffix = secure_token_hex(6);
+                }
+                Id::new(format!("{}{suffix}", kind.prefix()))
             }
             IdKind::Participant => Id::new(format!("agent:local/{}", self.random_hex(6))),
             _ => {
@@ -258,8 +291,54 @@ mod tests {
     }
 
     #[test]
+    fn production_artifact_entropy_preserves_the_lease_id_sequence() {
+        let restored = CounterIds::with_counters(BTreeMap::new(), 0);
+        let production = CounterIds::with_artifact_entropy(BTreeMap::new());
+        assert_eq!(production.next(IdKind::Lease), restored.next(IdKind::Lease));
+        restored.next(IdKind::Artifact);
+        assert_eq!(
+            production.next(IdKind::Artifact).kind(),
+            Some(IdKind::Artifact)
+        );
+        assert_eq!(production.next(IdKind::Lease), restored.next(IdKind::Lease));
+    }
+
+    #[test]
     fn leases_render_as_hex() {
         let id = CounterIds::new().next(IdKind::Lease);
         assert_eq!(id.kind(), Some(IdKind::Lease));
+    }
+
+    #[test]
+    fn production_entropy_preserves_counters_and_avoids_seed_zero_reset() {
+        let ids = CounterIds::new();
+        ids.next(IdKind::Ticket);
+        ids.next(IdKind::Ticket);
+        let snap = ids.snapshot();
+
+        let seed_zero_lease = CounterIds::with_counters(snap.clone(), 0).next(IdKind::Lease);
+        let seed_zero_artifact = CounterIds::with_counters(snap.clone(), 0).next(IdKind::Artifact);
+
+        let first = CounterIds::with_production_entropy(snap.clone());
+        let second = CounterIds::with_production_entropy(snap);
+
+        assert_eq!(first.next(IdKind::Ticket).as_str(), "T-3");
+        assert_eq!(second.next(IdKind::Ticket).as_str(), "T-3");
+
+        let lease_a = first.next(IdKind::Lease);
+        let lease_b = second.next(IdKind::Lease);
+        assert_eq!(lease_a.kind(), Some(IdKind::Lease));
+        assert_eq!(lease_b.kind(), Some(IdKind::Lease));
+        assert_ne!(lease_a, lease_b);
+        assert_ne!(lease_a, seed_zero_lease);
+        assert_ne!(lease_b, seed_zero_lease);
+
+        let artifact_a = first.next(IdKind::Artifact);
+        let artifact_b = second.next(IdKind::Artifact);
+        assert_eq!(artifact_a.kind(), Some(IdKind::Artifact));
+        assert_eq!(artifact_b.kind(), Some(IdKind::Artifact));
+        assert_ne!(artifact_a, artifact_b);
+        assert_ne!(artifact_a, seed_zero_artifact);
+        assert_ne!(artifact_b, seed_zero_artifact);
     }
 }

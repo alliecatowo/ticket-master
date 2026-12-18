@@ -34,6 +34,8 @@
 //!   already live outside the log, spilled to disk).
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -92,6 +94,8 @@ pub struct Store {
     /// default on every constructor below, so an unconfigured `Store` behaves exactly as before
     /// this field existed -- see [`Store::with_decider`].
     decider: Option<Arc<dyn TriageDecider>>,
+    #[cfg(test)]
+    write_blob_bytes: fn(&mut File, &[u8]) -> io::Result<()>,
 }
 
 /// One open [`tm_events::log::Tx`], scoped to a single [`Store::transaction`] call.
@@ -546,6 +550,60 @@ fn redact_artifact_bytes(bytes: Vec<u8>) -> Vec<u8> {
     }
 }
 
+/// Install a content-addressed blob without opening an existing destination for writing.
+/// This helper installs immutable files. A later SQLite failure may leave an unreferenced blob.
+fn install_artifact_blob(
+    path: &Path,
+    hash: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> tm_types::Result<()> {
+    if verify_artifact_blob(path, hash)? {
+        return Ok(());
+    }
+
+    let parent = path.parent().ok_or_else(|| {
+        TmError::storage(format!("artifact path has no parent: {}", path.display()))
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    write(staged.as_file_mut())?;
+    staged.as_file().sync_all()?;
+
+    match staged.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            if error.error.kind() == io::ErrorKind::AlreadyExists
+                && verify_artifact_blob(path, hash)?
+            {
+                return Ok(());
+            }
+            Err(error.error.into())
+        }
+    }
+}
+
+/// Check the content-addressed destination if it exists. Never replace even a corrupt blob.
+fn verify_artifact_blob(path: &Path, hash: &str) -> tm_types::Result<bool> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if blake3::Hasher::new()
+        .update_reader(file)?
+        .finalize()
+        .to_hex()
+        .as_str()
+        != hash
+    {
+        return Err(TmError::storage(format!(
+            "artifact blob {} does not match its content hash",
+            path.display()
+        )));
+    }
+    Ok(true)
+}
+
 impl Store {
     /// Open (creating if absent) the project rooted at `project_root`, using the real wall clock
     /// and a fresh [`tm_types::CounterIds`] restored from persisted counters. Prefer
@@ -570,7 +628,7 @@ impl Store {
             crate::schema::migrate(&mut conn, clock.as_ref())?;
             Self::read_counters(&conn)?
         };
-        let ids: Arc<dyn IdSource> = Arc::new(CounterIds::with_counters(counters, 0));
+        let ids: Arc<dyn IdSource> = Arc::new(CounterIds::with_artifact_entropy(counters));
         Store::open_with_at(state_dir, clock, ids)
     }
 
@@ -606,6 +664,8 @@ impl Store {
             ids,
             state_dir: state_dir.to_path_buf(),
             decider: None,
+            #[cfg(test)]
+            write_blob_bytes: File::write_all,
         })
     }
 
@@ -650,19 +710,57 @@ impl Store {
     where
         F: FnOnce(&ProjectView) -> tm_types::Result<Vec<EventDraft>>,
     {
-        self.run_command_with_extra(build, |_tx, _events| Ok(()))
+        self.run_command_with_extra(None, build, |_tx, _events| Ok(()))
+    }
+
+    fn run_review_command<F>(
+        &self,
+        ticket: &TicketId,
+        expected_seq: Option<u64>,
+        build: F,
+    ) -> tm_types::Result<Vec<Event>>
+    where
+        F: FnOnce(&ProjectView) -> tm_types::Result<Vec<EventDraft>>,
+    {
+        self.run_command_with_extra(expected_seq.map(|seq| (ticket, seq)), build, |_, _| Ok(()))
     }
 
     /// Like [`Store::run_command`], plus an `extra` hook run after every draft has been appended
     /// and materialized (and before the post-write invariant check), for the rare command that
     /// must write outside [`crate::materialize::apply`] (see the module-level note).
-    fn run_command_with_extra<F, G>(&self, build: F, extra: G) -> tm_types::Result<Vec<Event>>
+    fn run_command_with_extra<F, G>(
+        &self,
+        expected_submission: Option<(&TicketId, u64)>,
+        build: F,
+        extra: G,
+    ) -> tm_types::Result<Vec<Event>>
     where
         F: FnOnce(&ProjectView) -> tm_types::Result<Vec<EventDraft>>,
         G: FnOnce(&Tx<'_>, &[Event]) -> tm_types::Result<()>,
     {
         let tx = self.log.begin()?;
         let view = Self::read_view(tx.raw())?;
+        if let Some((ticket, expected_seq)) = expected_submission {
+            if !view.tickets.contains_key(ticket) {
+                return Err(TmError::not_found("ticket", ticket));
+            }
+            let latest: Option<i64> = tx
+                .raw()
+                .query_row(
+                    "SELECT MAX(seq) FROM events WHERE subject = ?1 AND kind = ?2",
+                    rusqlite::params![
+                        ticket.as_str(),
+                        tm_events::EventKind::TicketSubmitted.as_str()
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(storage_err)?;
+            if latest.and_then(|seq| u64::try_from(seq).ok()) != Some(expected_seq) {
+                return Err(TmError::conflict(format!(
+                    "{ticket} no longer has the reviewed submission; refresh the review before deciding"
+                )));
+            }
+        }
         let drafts = build(&view)?;
         let mut events = Vec::with_capacity(drafts.len());
         for draft in drafts {
@@ -1012,6 +1110,16 @@ impl Store {
                 "Submitting a ticket needs at least one piece of evidence; store a result with artifact.store and attach its returned artifact ID",
             ));
         }
+        // Keep the first occurrence of each artifact so repeated IDs neither duplicate the
+        // payload list nor emit duplicate evidence events.
+        let mut seen = std::collections::HashSet::with_capacity(evidence.len());
+        let mut unique: Vec<ArtifactId> = Vec::with_capacity(evidence.len());
+        for artifact in evidence {
+            if seen.insert(artifact.clone()) {
+                unique.push(artifact);
+            }
+        }
+        let evidence = unique;
         let ticket = ticket.clone();
         self.run_command(move |view| {
             let t = view
@@ -1027,6 +1135,7 @@ impl Store {
                 Payload::from(TicketSubmittedPayload {
                     ticket: ticket.clone(),
                     summary: summary.clone(),
+                    evidence: Some(evidence.clone()),
                 }),
             ));
             for artifact in &evidence {
@@ -1037,7 +1146,7 @@ impl Store {
                     &ticket,
                     EvidenceKind::Review,
                     artifact,
-                    "submission evidence".to_string(),
+                    crate::review::SUBMISSION_EVIDENCE_SUMMARY.to_string(),
                     actor.clone(),
                 ));
             }
@@ -1208,17 +1317,27 @@ impl Store {
         note: Option<String>,
         actor: ParticipantId,
     ) -> tm_types::Result<Vec<Event>> {
+        self.accept_submission(ticket, note, actor, None)
+    }
+
+    /// Accept only the reviewed submission when its sequence is supplied.
+    pub fn accept_submission(
+        &self,
+        ticket: &TicketId,
+        note: Option<String>,
+        actor: ParticipantId,
+        expected_submission_seq: Option<u64>,
+    ) -> tm_types::Result<Vec<Event>> {
         if !actor.is_human() {
             return Err(TmError::AuthorityDenied(format!(
                 "{actor} cannot accept a submission: only a human can certify work directly"
             )));
         }
-        let ticket = ticket.clone();
-        self.run_command(move |view| {
+        self.run_review_command(ticket, expected_submission_seq, move |view| {
             let t = view
                 .tickets
-                .get(&ticket)
-                .ok_or_else(|| TmError::not_found("ticket", &ticket))?;
+                .get(ticket)
+                .ok_or_else(|| TmError::not_found("ticket", ticket))?;
             let step = |from, trigger| {
                 machine::transition(from, trigger)
                     .map_err(|e| TmError::InvalidTransition(e.to_string()))
@@ -1230,8 +1349,8 @@ impl Store {
                     (
                         auditing,
                         vec![
-                            state_changed_draft(&ticket, t.state, verifying, actor.clone()),
-                            state_changed_draft(&ticket, verifying, auditing, actor.clone()),
+                            state_changed_draft(ticket, t.state, verifying, actor.clone()),
+                            state_changed_draft(ticket, verifying, auditing, actor.clone()),
                             EventDraft::new(
                                 actor.clone(),
                                 Id::from(ticket.clone()),
@@ -1248,7 +1367,7 @@ impl Store {
                     (
                         auditing,
                         vec![
-                            state_changed_draft(&ticket, t.state, auditing, actor.clone()),
+                            state_changed_draft(ticket, t.state, auditing, actor.clone()),
                             EventDraft::new(
                                 actor.clone(),
                                 Id::from(ticket.clone()),
@@ -1272,12 +1391,7 @@ impl Store {
             };
             let closed = step(auditing, Trigger::AuditPassed)?;
             let mut drafts = drafts;
-            drafts.push(state_changed_draft(
-                &ticket,
-                auditing,
-                closed,
-                actor.clone(),
-            ));
+            drafts.push(state_changed_draft(ticket, auditing, closed, actor.clone()));
             drafts.extend([
                 EventDraft::new(
                     actor.clone(),
@@ -1312,24 +1426,29 @@ impl Store {
         reason: String,
         actor: ParticipantId,
     ) -> tm_types::Result<Vec<Event>> {
+        self.reject_submission(ticket, reason, actor, None)
+    }
+
+    /// Send back only the reviewed submission when its sequence is supplied.
+    pub fn reject_submission(
+        &self,
+        ticket: &TicketId,
+        reason: String,
+        actor: ParticipantId,
+        expected_submission_seq: Option<u64>,
+    ) -> tm_types::Result<Vec<Event>> {
         if !actor.is_human() {
             return Err(TmError::AuthorityDenied(format!(
                 "{actor} cannot reject a submission directly: only a human can"
             )));
         }
         let reason = rejection_reason(ticket, &reason)?;
-        let id = ticket.clone();
-        let failure_reason = reason.clone();
-        let auditing_rejection = self
-            .view()?
-            .tickets
-            .get(&id)
-            .is_some_and(|t| t.state == TicketState::Auditing);
-        let mut events = self.run_command(move |view| {
+        let id = ticket;
+        self.run_review_command(id, expected_submission_seq, move |view| {
             let t = view
                 .tickets
-                .get(&id)
-                .ok_or_else(|| TmError::not_found("ticket", &id))?;
+                .get(id)
+                .ok_or_else(|| TmError::not_found("ticket", id))?;
             let step = |from, trigger| {
                 machine::transition(from, trigger)
                     .map_err(|e| TmError::InvalidTransition(e.to_string()))
@@ -1340,8 +1459,8 @@ impl Store {
                     let recovery = step(verifying, Trigger::VerificationFailed)?;
                     (
                         vec![
-                            state_changed_draft(&id, t.state, verifying, actor.clone()),
-                            state_changed_draft(&id, verifying, recovery, actor.clone()),
+                            state_changed_draft(id, t.state, verifying, actor.clone()),
+                            state_changed_draft(id, verifying, recovery, actor.clone()),
                         ],
                         false,
                     )
@@ -1349,14 +1468,14 @@ impl Store {
                 TicketState::Verifying => {
                     let recovery = step(t.state, Trigger::VerificationFailed)?;
                     (
-                        vec![state_changed_draft(&id, t.state, recovery, actor.clone())],
+                        vec![state_changed_draft(id, t.state, recovery, actor.clone())],
                         false,
                     )
                 }
                 TicketState::Auditing => {
                     let rework = step(t.state, Trigger::AuditRejectedMinor)?;
                     (
-                        vec![state_changed_draft(&id, t.state, rework, actor.clone())],
+                        vec![state_changed_draft(id, t.state, rework, actor.clone())],
                         true,
                     )
                 }
@@ -1390,17 +1509,18 @@ impl Store {
                     }),
                 )
             });
+            if !auditing_rejection {
+                drafts.extend(self.failure_drafts(
+                    view,
+                    t,
+                    TicketState::Recovery,
+                    FailureClass::VerificationFailed,
+                    reason,
+                    ParticipantId::system(),
+                )?);
+            }
             Ok(drafts)
-        })?;
-        if !auditing_rejection {
-            events.extend(self.record_failure(
-                ticket,
-                FailureClass::VerificationFailed,
-                failure_reason,
-                ParticipantId::system(),
-            )?);
-        }
-        Ok(events)
+        })
     }
 
     /// Deterministic machinery's own counterpart to [`Store::reject`]: an automatic verification
@@ -1603,117 +1723,128 @@ impl Store {
         detail: String,
         actor: ParticipantId,
     ) -> tm_types::Result<Vec<Event>> {
-        let ticket = ticket.clone();
         self.run_command(move |view| {
             let t = view
                 .tickets
-                .get(&ticket)
-                .ok_or_else(|| TmError::not_found("ticket", &ticket))?;
-            // `attempts` was incremented when the lease was acquired, so it already names the
-            // attempt that just failed. A ticket that failed without ever being leased still
-            // counts as one attempt.
-            let attempt = t.attempts.max(1);
-            let can_retry =
-                class.is_retryable() && attempt < t.retry.max_attempts && !t.budget.is_exhausted();
-            let trigger = if can_retry {
-                Trigger::RetryScheduled
-            } else {
-                Trigger::RetryExhausted
-            };
-            // The failure also joins the ticket's own history (`Ticket::failures`), which is what
-            // the next attempt's context pack shows its worker ("prior failures") and what
-            // `tm run` reports; `ticket.failed` alone only carries the reason for the log.
-            let mut failures = t.failures.clone();
-            failures.push(FailureRecord {
-                class,
-                detail: detail.clone(),
-                at: self.clock.now(),
-                attempt,
-            });
-            let mut drafts = vec![
-                EventDraft::new(
-                    actor.clone(),
-                    Id::from(ticket.clone()),
-                    Payload::from(TicketFailedPayload {
-                        ticket: ticket.clone(),
-                        reason: detail.clone(),
-                    }),
-                ),
-                EventDraft::new(
-                    actor.clone(),
-                    Id::from(ticket.clone()),
-                    Payload::from(TicketUpdatedPayload {
-                        ticket: ticket.clone(),
-                        fields: serde_json::json!({ "failures": failures }),
-                    }),
-                ),
-            ];
-            // The failed executor is finished with this attempt, so its lease ends here and the
-            // authority it held reverts. Leaving the lease live would block every later attempt
-            // on the double-lease invariant (SPEC.md §4.5, §8).
-            for lease in view.leases.values().filter(|l| l.ticket == ticket) {
-                drafts.push(EventDraft::new(
-                    actor.clone(),
-                    Id::from(ticket.clone()),
-                    Payload::from(TicketLeaseReleasedPayload {
-                        ticket: ticket.clone(),
-                        lease: lease.id.clone(),
-                    }),
-                ));
-                drafts.push(EventDraft::new(
-                    actor.clone(),
-                    Id::from(ticket.clone()),
-                    Payload::from(AuthorityRevertedPayload {
-                        subject: lease.holder.clone(),
-                        ticket: Some(ticket.clone()),
-                        to_seq: 0,
-                    }),
-                ));
-            }
-            // Failure is two transitions, not one: the ticket enters Recovery, and only from
-            // there does the retry policy decide between another attempt and escalation. A
-            // ticket already in Recovery (a failed verification, say) skips the first step.
-            let mut from = t.state;
-            if from != TicketState::Recovery {
-                let into_recovery = machine::transition(from, Trigger::Failed)
-                    .map_err(|e| TmError::InvalidTransition(e.to_string()))?;
-                drafts.push(state_changed_draft(
-                    &ticket,
-                    from,
-                    into_recovery,
-                    actor.clone(),
-                ));
-                from = into_recovery;
-            }
-            let to = machine::transition(from, trigger)
-                .map_err(|e| TmError::InvalidTransition(e.to_string()))?;
-            drafts.push(state_changed_draft(&ticket, from, to, actor.clone()));
-            if can_retry {
-                let not_before = self
-                    .clock
-                    .now()
-                    .plus_seconds(t.retry.delay_for_attempt(attempt) as i64);
-                drafts.push(EventDraft::new(
-                    actor.clone(),
-                    Id::from(ticket.clone()),
-                    Payload::from(TicketRetryScheduledPayload {
-                        ticket: ticket.clone(),
-                        attempt,
-                        not_before,
-                    }),
-                ));
-            } else {
-                drafts.push(EventDraft::new(
-                    actor.clone(),
-                    Id::from(ticket.clone()),
-                    Payload::from(TicketEscalatedPayload {
-                        ticket: ticket.clone(),
-                        reason: detail.clone(),
-                    }),
-                ));
-            }
-            Ok(drafts)
+                .get(ticket)
+                .ok_or_else(|| TmError::not_found("ticket", ticket))?;
+            self.failure_drafts(view, t, t.state, class, detail, actor)
         })
+    }
+
+    fn failure_drafts(
+        &self,
+        view: &ProjectView,
+        t: &Ticket,
+        mut from: TicketState,
+        class: FailureClass,
+        detail: String,
+        actor: ParticipantId,
+    ) -> tm_types::Result<Vec<EventDraft>> {
+        let ticket = &t.id;
+        // `attempts` was incremented when the lease was acquired, so it already names the
+        // attempt that just failed. A ticket that failed without ever being leased still
+        // counts as one attempt.
+        let attempt = t.attempts.max(1);
+        let can_retry =
+            class.is_retryable() && attempt < t.retry.max_attempts && !t.budget.is_exhausted();
+        let trigger = if can_retry {
+            Trigger::RetryScheduled
+        } else {
+            Trigger::RetryExhausted
+        };
+        // The failure also joins the ticket's own history (`Ticket::failures`), which is what
+        // the next attempt's context pack shows its worker ("prior failures") and what
+        // `tm run` reports; `ticket.failed` alone only carries the reason for the log.
+        let mut failures = t.failures.clone();
+        failures.push(FailureRecord {
+            class,
+            detail: detail.clone(),
+            at: self.clock.now(),
+            attempt,
+        });
+        let mut drafts = vec![
+            EventDraft::new(
+                actor.clone(),
+                Id::from(ticket.clone()),
+                Payload::from(TicketFailedPayload {
+                    ticket: ticket.clone(),
+                    reason: detail.clone(),
+                }),
+            ),
+            EventDraft::new(
+                actor.clone(),
+                Id::from(ticket.clone()),
+                Payload::from(TicketUpdatedPayload {
+                    ticket: ticket.clone(),
+                    fields: serde_json::json!({ "failures": failures }),
+                }),
+            ),
+        ];
+        // The failed executor is finished with this attempt, so its lease ends here and the
+        // authority it held reverts. Leaving the lease live would block every later attempt
+        // on the double-lease invariant (SPEC.md §4.5, §8).
+        for lease in view.leases.values().filter(|l| &l.ticket == ticket) {
+            drafts.push(EventDraft::new(
+                actor.clone(),
+                Id::from(ticket.clone()),
+                Payload::from(TicketLeaseReleasedPayload {
+                    ticket: ticket.clone(),
+                    lease: lease.id.clone(),
+                }),
+            ));
+            drafts.push(EventDraft::new(
+                actor.clone(),
+                Id::from(ticket.clone()),
+                Payload::from(AuthorityRevertedPayload {
+                    subject: lease.holder.clone(),
+                    ticket: Some(ticket.clone()),
+                    to_seq: 0,
+                }),
+            ));
+        }
+        // Failure is two transitions, not one: the ticket enters Recovery, and only from
+        // there does the retry policy decide between another attempt and escalation. A
+        // ticket already in Recovery (a failed verification, say) skips the first step.
+        if from != TicketState::Recovery {
+            let into_recovery = machine::transition(from, Trigger::Failed)
+                .map_err(|e| TmError::InvalidTransition(e.to_string()))?;
+            drafts.push(state_changed_draft(
+                ticket,
+                from,
+                into_recovery,
+                actor.clone(),
+            ));
+            from = into_recovery;
+        }
+        let to = machine::transition(from, trigger)
+            .map_err(|e| TmError::InvalidTransition(e.to_string()))?;
+        drafts.push(state_changed_draft(ticket, from, to, actor.clone()));
+        if can_retry {
+            let not_before = self
+                .clock
+                .now()
+                .plus_seconds(t.retry.delay_for_attempt(attempt) as i64);
+            drafts.push(EventDraft::new(
+                actor.clone(),
+                Id::from(ticket.clone()),
+                Payload::from(TicketRetryScheduledPayload {
+                    ticket: ticket.clone(),
+                    attempt,
+                    not_before,
+                }),
+            ));
+        } else {
+            drafts.push(EventDraft::new(
+                actor.clone(),
+                Id::from(ticket.clone()),
+                Payload::from(TicketEscalatedPayload {
+                    ticket: ticket.clone(),
+                    reason: detail.clone(),
+                }),
+            ));
+        }
+        Ok(drafts)
     }
 
     /// Acquire a lease on `ticket` for `holder` (`SPEC.md` §4.5). See
@@ -2148,12 +2279,6 @@ impl Store {
         let meta = tm_auth::redact_json(&meta);
         let id = ArtifactId::new(self.ids.next(IdKind::Artifact).as_str())?;
         let (hash, storage) = crate::artifact::plan_storage(&self.state_dir, &bytes);
-        if let ArtifactStorage::OnDisk(path) = &storage {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(path, &bytes)?;
-        }
         let storage_text = encode_artifact_storage(&storage);
         let kind_text = to_json_text(&kind)?;
         let meta_text = serde_json::to_string(&meta).map_err(TmError::from)?;
@@ -2161,9 +2286,18 @@ impl Store {
         let insert_id = id.clone();
         let media_type_for_sql = media_type.clone();
         let storage_text_for_sql = storage_text.clone();
+        #[cfg(test)]
+        let write_blob_bytes = self.write_blob_bytes;
+        #[cfg(not(test))]
+        let write_blob_bytes = File::write_all;
 
         self.run_command_with_extra(
-            move |_view| {
+            None,
+            move |view| {
+                if view.artifacts.contains_key(&id) {
+                    return Err(TmError::conflict(format!("artifact ID {id} is already in use")));
+                }
+
                 Ok(vec![EventDraft::new(
                     actor,
                     Id::from(id.clone()),
@@ -2194,6 +2328,9 @@ impl Store {
                         ],
                     )
                     .map_err(storage_err)?;
+                if let ArtifactStorage::OnDisk(path) = &storage {
+                    install_artifact_blob(path, &hash, |file| write_blob_bytes(file, &bytes))?;
+                }
                 Ok(())
             },
         )
@@ -2235,22 +2372,54 @@ impl Store {
         summary: String,
         actor: ParticipantId,
     ) -> tm_types::Result<Vec<Event>> {
-        let ticket = ticket.clone();
-        let artifact = artifact.clone();
+        self.record_evidence(ticket, Some(kind), artifact, summary, actor)
+    }
+
+    /// Attach additional executor evidence while preserving any existing link for the ticket
+    /// and artifact. The existence check and append share the same transaction.
+    pub fn attach_executor_evidence_if_missing(
+        &self,
+        ticket: &TicketId,
+        artifact: &ArtifactId,
+        summary: String,
+        actor: ParticipantId,
+    ) -> tm_types::Result<Vec<Event>> {
+        self.record_evidence(ticket, None, artifact, summary, actor)
+    }
+
+    fn record_evidence(
+        &self,
+        ticket: &TicketId,
+        explicit_kind: Option<EvidenceKind>,
+        artifact: &ArtifactId,
+        summary: String,
+        actor: ParticipantId,
+    ) -> tm_types::Result<Vec<Event>> {
         self.run_command(move |view| {
-            if !view.tickets.contains_key(&ticket) {
-                return Err(TmError::not_found("ticket", &ticket));
+            if !view.tickets.contains_key(ticket) {
+                return Err(TmError::not_found("ticket", ticket));
             }
-            if !view.artifacts.contains_key(&artifact) {
-                return Err(TmError::not_found("artifact", &artifact));
-            }
-            Ok(vec![evidence_draft(
-                &ticket,
-                kind,
-                &artifact,
-                summary.clone(),
-                actor.clone(),
-            )])
+            let stored_artifact = view
+                .artifacts
+                .get(artifact)
+                .ok_or_else(|| TmError::not_found("artifact", artifact))?;
+            let kind = match explicit_kind {
+                Some(kind) => kind,
+                None => {
+                    if view
+                        .evidence
+                        .iter()
+                        .any(|item| item.ticket == *ticket && item.artifact == *artifact)
+                    {
+                        return Ok(Vec::new());
+                    }
+                    match stored_artifact.kind {
+                        ArtifactKind::Patch => EvidenceKind::Diff,
+                        _ => EvidenceKind::Review,
+                    }
+                }
+            };
+            Ok(vec![evidence_draft(ticket, kind, artifact, summary, actor)])
         })
     }
 
@@ -2568,7 +2737,8 @@ impl Store {
         Ok(())
     }
 
-    /// The full project view, assembled from materialized state.
+    /// The full project view, assembled from materialized state within a single SQLite read
+    /// transaction.
     ///
     /// Applies the on-disk artifact read fallback: an [`ArtifactStorage::OnDisk`] path recorded
     /// at write time that no longer exists (e.g. because the state directory was copied
@@ -2576,8 +2746,37 @@ impl Store {
     /// `<state_dir>/artifacts/<hash>` before being handed back. This never rewrites what was
     /// persisted to the event log or the `artifacts` table — see this module's top-level note.
     pub fn view(&self) -> tm_types::Result<ProjectView> {
+        self.view_with_head().map(|(view, _)| view)
+    }
+
+    /// Read the projected state and the event log head from the same SQLite WAL read transaction.
+    ///
+    /// Reading all projection tables and `MAX(seq)` inside one deferred read transaction pins a
+    /// single WAL read mark so the returned [`ProjectView`] and event head always correspond to
+    /// the exact same committed transaction boundary. On-disk artifact fallback resolution runs
+    /// after the transaction closes so filesystem checks never extend the WAL read snapshot.
+    pub fn view_with_head(&self) -> tm_types::Result<(ProjectView, u64)> {
         let conn = tm_events::schema::open_read_connection(self.log.path())?;
-        let mut view = Self::read_view(&conn)?;
+        let tx = conn.unchecked_transaction().map_err(storage_err)?;
+        let mut view = Self::read_view(&tx)?;
+        let head: i64 = tx
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
+                row.get(0)
+            })
+            .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
+        self.resolve_artifact_paths(&mut view);
+        Ok((view, u64::try_from(head).unwrap_or(0)))
+    }
+
+    /// Read the projected state and the event prefix it includes. Both the projection and the
+    /// event head are read from the same SQLite snapshot before reading the immutable prefix.
+    pub fn view_with_events(&self) -> tm_types::Result<(ProjectView, Vec<Event>)> {
+        let (view, head) = self.view_with_head()?;
+        Ok((view, self.log.read_range(1, head)?))
+    }
+
+    fn resolve_artifact_paths(&self, view: &mut ProjectView) {
         for artifact in view.artifacts.values_mut() {
             if let ArtifactStorage::OnDisk(path) = &artifact.storage {
                 if !path.exists() {
@@ -2587,7 +2786,6 @@ impl Store {
                 }
             }
         }
-        Ok(view)
     }
 
     /// The narrow view `tm-scheduler` needs.
@@ -5111,6 +5309,141 @@ mod tests {
     }
 
     #[test]
+    fn an_artifact_id_collision_does_not_replace_metadata_or_write_another_blob() {
+        let (dir, original_store) = open_store();
+        let original = vec![b'a'; crate::artifact::INLINE_LIMIT_BYTES + 1];
+        let original_events = original_store
+            .store_artifact(
+                ArtifactKind::Report,
+                "text/plain".into(),
+                original.clone(),
+                serde_json::json!({ "candidate": "original" }),
+                None,
+                actor(),
+            )
+            .expect("store original artifact");
+        let id = ArtifactId::new(original_events[0].subject.as_str()).expect("artifact ID");
+        let original_artifact = original_store.view().expect("view").artifacts[&id].clone();
+
+        // A second deterministic source with the same starting seed forces the same generated ID.
+        let reopened = Store::open_with(
+            dir.path(),
+            Arc::new(FixedClock::epoch()),
+            Arc::new(CounterIds::new()),
+        )
+        .expect("open with colliding ID source");
+        let collision = reopened
+            .store_artifact(
+                ArtifactKind::File,
+                "application/octet-stream".into(),
+                vec![b'b'; original.len()],
+                serde_json::json!({ "candidate": "replacement" }),
+                None,
+                actor(),
+            )
+            .expect_err("the generated ID is already in use");
+        assert!(matches!(collision, TmError::Conflict(_)));
+
+        let view = reopened.view().expect("view after conflict");
+        assert_eq!(view.artifacts.len(), 1);
+        assert_eq!(view.artifacts[&id], original_artifact);
+        let ArtifactStorage::OnDisk(path) = &original_artifact.storage else {
+            panic!("large fixture must spill");
+        };
+        assert_eq!(std::fs::read(path).expect("original bytes"), original);
+        assert_eq!(
+            std::fs::read_dir(reopened.state_dir().join("artifacts"))
+                .expect("artifact blobs")
+                .count(),
+            1
+        );
+        assert_eq!(
+            reopened
+                .event_count_for(&id.into())
+                .expect("artifact events"),
+            1
+        );
+    }
+
+    #[test]
+    fn shared_blobs_are_reused_and_failed_fresh_spills_leave_no_event() {
+        let (dir, mut store) = open_store();
+        let original = vec![b'a'; crate::artifact::INLINE_LIMIT_BYTES + 1];
+        let report = |store: &Store, bytes| {
+            store.store_artifact(
+                ArtifactKind::Report,
+                "text/plain".into(),
+                bytes,
+                serde_json::json!({}),
+                None,
+                actor(),
+            )
+        };
+        let first = report(&store, original.clone()).expect("store original report");
+        let first_id = ArtifactId::new(first[0].subject.as_str()).expect("first artifact ID");
+
+        // Opening an existing blob for writing must not be needed. A fresh spill using this
+        // writer gets a partial temporary file and fails before installing a destination.
+        store.write_blob_bytes = |file, bytes| {
+            file.write_all(&bytes[..8])?;
+            Err(io::Error::other("fixture spill write failure"))
+        };
+        let second = report(&store, original.clone()).expect("reuse the existing verified blob");
+        let second_id = ArtifactId::new(second[0].subject.as_str()).expect("second artifact ID");
+        assert_ne!(first_id, second_id);
+
+        let fresh = vec![b'b'; original.len()];
+        let fresh_hash = crate::artifact::hash_bytes(&fresh);
+        let failure = report(&store, fresh).expect_err("simulate a partial write to a fresh blob");
+        assert!(failure.to_string().contains("fixture spill write failure"));
+        drop(store);
+
+        let reopened = Store::open(dir.path()).expect("reopen fixture");
+        let view = reopened.view().expect("artifact view");
+        assert_eq!(view.artifacts.len(), 2);
+        let first = &view.artifacts[&first_id];
+        let second = &view.artifacts[&second_id];
+        assert_eq!(first.hash, crate::artifact::hash_bytes(&original));
+        assert_eq!(second.hash, first.hash);
+        assert_eq!(second.storage, first.storage);
+        let ArtifactStorage::OnDisk(path) = &first.storage else {
+            panic!("large fixture must spill");
+        };
+        assert_eq!(std::fs::read(path).expect("read original blob"), original);
+        let blobs = reopened.state_dir().join("artifacts");
+        assert!(!blobs.join(fresh_hash).exists());
+        assert_eq!(std::fs::read_dir(blobs).expect("artifact blobs").count(), 1);
+        assert_eq!(
+            reopened.log.read_from(1, 3).expect("artifact events").len(),
+            2
+        );
+        assert!(reopened.log.verify_chain().expect("event chain").is_valid());
+    }
+
+    #[test]
+    fn an_artifact_install_race_verifies_the_existing_winner() {
+        let bytes = b"intended artifact bytes";
+        let hash = crate::artifact::hash_bytes(bytes);
+        for winner in [bytes.as_slice(), b"unrelated bytes".as_slice()] {
+            let dir = TempDir::new().expect("fixture");
+            let path = dir.path().join(&hash);
+            let result = install_artifact_blob(&path, &hash, |staged| {
+                staged.write_all(bytes)?;
+                // Create the competing destination after the initial existence check.
+                std::fs::write(&path, winner)
+            });
+            assert_eq!(result.is_ok(), winner == bytes);
+            assert_eq!(std::fs::read(&path).expect("read winner"), winner);
+            assert_eq!(
+                std::fs::read_dir(dir.path())
+                    .expect("artifact blobs")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
     fn relocated_state_dir_reads_spilled_artifact_bytes_back_via_the_fallback() {
         let tmp = TempDir::new().expect("tempdir");
         let dir_a = tmp.path().join("a");
@@ -5195,6 +5528,250 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, TmError::NotFound { .. }));
+    }
+
+    #[test]
+    fn submit_dedupes_repeated_evidence_artifacts_and_stays_atomic_on_missing() {
+        let (_dir, store) = open_store();
+        let ticket_id = create_root_ticket(&store);
+        let worker: ParticipantId = "agent:builtin/worker".parse().unwrap();
+        store.activate(&ticket_id, actor()).expect("activate");
+        store
+            .acquire_lease(
+                &ticket_id,
+                worker.clone(),
+                Authority::none(),
+                vec![],
+                60,
+                actor(),
+            )
+            .expect("acquire lease");
+        store
+            .transition(&ticket_id, Trigger::WorkStarted, worker.clone())
+            .expect("work started");
+        let store_art = |body: &[u8]| {
+            let events = store
+                .store_artifact(
+                    ArtifactKind::Report,
+                    "text/plain".into(),
+                    body.to_vec(),
+                    serde_json::json!({}),
+                    Some(ticket_id.clone()),
+                    worker.clone(),
+                )
+                .expect("store_artifact");
+            ArtifactId::new(events[0].subject.as_str()).expect("artifact id")
+        };
+        let a = store_art(b"report a");
+        let b = store_art(b"report b");
+
+        // A missing artifact anywhere in the list rejects without writing anything.
+        let bogus = ArtifactId::new("ART-000000000000").unwrap();
+        let before = store
+            .events_for_subject(&ticket_id.clone().into())
+            .expect("events")
+            .len();
+        let err = store
+            .submit(
+                &ticket_id,
+                "done".into(),
+                vec![a.clone(), bogus.clone(), a.clone()],
+                worker.clone(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, TmError::NotFound { .. }));
+        let after = store
+            .events_for_subject(&ticket_id.clone().into())
+            .expect("events")
+            .len();
+        assert_eq!(before, after);
+
+        store
+            .submit(
+                &ticket_id,
+                "done".into(),
+                vec![a.clone(), b.clone(), a.clone()],
+                worker.clone(),
+            )
+            .expect("submit");
+        let events = store
+            .events_for_subject(&ticket_id.clone().into())
+            .expect("events");
+        let submitted = events
+            .iter()
+            .skip(before)
+            .filter(|e| format!("{:?}", e.payload).contains("evidence_attached"))
+            .count();
+        assert_eq!(submitted, 2, "one evidence event per distinct artifact");
+        let payload_evidence = events
+            .iter()
+            .skip(before)
+            .find_map(|e| e.payload.as_ticket_submitted())
+            .expect("ticket.submitted event")
+            .evidence
+            .clone();
+        assert_eq!(payload_evidence, Some(vec![a.clone(), b.clone()]));
+        let view = store.view().expect("view");
+        let rows = view
+            .evidence
+            .iter()
+            .filter(|ev| ev.ticket == ticket_id)
+            .count();
+        assert_eq!(rows, 2);
+    }
+
+    #[test]
+    fn attach_executor_evidence_if_missing_preserves_existing_and_infers_kind() {
+        let (_dir, store) = open_store();
+        let ticket_id = create_root_ticket(&store);
+        let worker: ParticipantId = "agent:builtin/worker".parse().unwrap();
+        store.activate(&ticket_id, actor()).expect("activate");
+        store
+            .acquire_lease(
+                &ticket_id,
+                worker.clone(),
+                Authority::none(),
+                vec![],
+                60,
+                actor(),
+            )
+            .expect("acquire lease");
+        store
+            .transition(&ticket_id, Trigger::WorkStarted, worker.clone())
+            .expect("work started");
+
+        let store_art = |kind: ArtifactKind, body: &[u8]| {
+            let events = store
+                .store_artifact(
+                    kind,
+                    "text/plain".into(),
+                    body.to_vec(),
+                    serde_json::json!({}),
+                    Some(ticket_id.clone()),
+                    worker.clone(),
+                )
+                .expect("store_artifact");
+            ArtifactId::new(events[0].subject.as_str()).expect("artifact id")
+        };
+
+        let existing_report = store_art(ArtifactKind::Report, b"submitted report");
+        let patch_artifact = store_art(ArtifactKind::Patch, b"diff --git a/x b/x\n");
+        let extra_report = store_art(ArtifactKind::Report, b"extra report");
+
+        store
+            .submit(
+                &ticket_id,
+                "done".to_string(),
+                vec![existing_report.clone()],
+                worker.clone(),
+            )
+            .expect("submit");
+        let events_before = store
+            .events_for_subject(&ticket_id.clone().into())
+            .expect("ticket events before")
+            .len();
+
+        // Preserves an existing (ticket, artifact) row with zero new events appended.
+        let noop = store
+            .attach_executor_evidence_if_missing(
+                &ticket_id,
+                &existing_report,
+                "executor summary".into(),
+                worker.clone(),
+            )
+            .expect("noop attach_executor_evidence_if_missing");
+        assert!(noop.is_empty(), "existing link must append zero events");
+        assert_eq!(
+            store
+                .events_for_subject(&ticket_id.clone().into())
+                .expect("ticket events after noop")
+                .len(),
+            events_before
+        );
+
+        // Attaches unlinked Patch as Diff and unlinked non-Patch (Report) as Review.
+        let patch_events = store
+            .attach_executor_evidence_if_missing(
+                &ticket_id,
+                &patch_artifact,
+                "patch summary".into(),
+                worker.clone(),
+            )
+            .expect("attach patch");
+        assert_eq!(patch_events.len(), 1);
+
+        let report_events = store
+            .attach_executor_evidence_if_missing(
+                &ticket_id,
+                &extra_report,
+                "report summary".into(),
+                worker.clone(),
+            )
+            .expect("attach report");
+        assert_eq!(report_events.len(), 1);
+
+        let view = store.view().expect("view");
+        let find_evidence = |artifact: &ArtifactId| {
+            view.evidence
+                .iter()
+                .find(|item| item.ticket == ticket_id && item.artifact == *artifact)
+                .expect("evidence row")
+        };
+        let preserved = find_evidence(&existing_report);
+        assert_eq!(preserved.kind, EvidenceKind::Review);
+        assert_eq!(preserved.summary, "submission evidence");
+
+        let attached_patch = find_evidence(&patch_artifact);
+        assert_eq!(attached_patch.kind, EvidenceKind::Diff);
+        assert_eq!(attached_patch.summary, "patch summary");
+
+        let attached_report = find_evidence(&extra_report);
+        assert_eq!(attached_report.kind, EvidenceKind::Review);
+        assert_eq!(attached_report.summary, "report summary");
+
+        // Rejects unknown ticket or unknown artifact with TmError::NotFound.
+        let bogus_ticket = TicketId::new("T-999").unwrap();
+        let err = store
+            .attach_executor_evidence_if_missing(
+                &bogus_ticket,
+                &existing_report,
+                "n/a".into(),
+                actor(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, TmError::NotFound { kind: "ticket", .. }));
+
+        let bogus_artifact = ArtifactId::new("ART-000000000000").unwrap();
+        let err = store
+            .attach_executor_evidence_if_missing(&ticket_id, &bogus_artifact, "n/a".into(), actor())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            TmError::NotFound {
+                kind: "artifact",
+                ..
+            }
+        ));
+
+        // Explicit Store::attach_evidence still appends and uses the caller's explicit kind.
+        let explicit = store
+            .attach_evidence(
+                &ticket_id,
+                EvidenceKind::Diff,
+                &existing_report,
+                "explicit override".into(),
+                actor(),
+            )
+            .expect("explicit attach_evidence");
+        assert_eq!(explicit.len(), 1);
+        let view_after = store.view().expect("view after explicit attach");
+        let updated = view_after
+            .evidence
+            .iter()
+            .find(|item| item.ticket == ticket_id && item.artifact == existing_report)
+            .expect("updated evidence row");
+        assert_eq!(updated.kind, EvidenceKind::Diff);
+        assert_eq!(updated.summary, "explicit override");
     }
 
     #[test]
@@ -6640,5 +7217,195 @@ mod tests {
                 .any(|e| e.kind == tm_events::EventKind::ClassifyDecided),
             "a decider error must not produce a classify.decided event"
         );
+    }
+
+    #[test]
+    fn view_with_head_is_consistent_under_concurrent_writer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const ROUNDS: u64 = 25;
+        const FINAL_HEAD: u64 = ROUNDS * 5;
+
+        fn assert_consistent_snapshot(view: &ProjectView, head: u64) {
+            assert!(head <= FINAL_HEAD, "unexpected head {head} > {FINAL_HEAD}");
+            let q = head / 5;
+            let r = head % 5;
+            assert_ne!(
+                r, 1,
+                "head {head} must never land between create_ticket's two events in one tx"
+            );
+
+            let (exp_tickets, exp_artifacts, exp_evidence) = match r {
+                0 => (q, q, q),
+                2 => (q + 1, q, q),
+                3 => (q + 1, q + 1, q),
+                4 => (q + 1, q + 1, q + 1),
+                _ => unreachable!("r == 1 checked above"),
+            };
+
+            assert_eq!(
+                view.tickets.len() as u64,
+                exp_tickets,
+                "tickets.len() torn at head {head}"
+            );
+            assert_eq!(
+                view.artifacts.len() as u64,
+                exp_artifacts,
+                "artifacts.len() torn at head {head}"
+            );
+            assert_eq!(
+                view.evidence.len() as u64,
+                exp_evidence,
+                "evidence.len() torn at head {head}"
+            );
+
+            for j in 1..=q {
+                let tid = TicketId::new(format!("T-{j}")).expect("ticket id");
+                let ticket = view
+                    .tickets
+                    .get(&tid)
+                    .unwrap_or_else(|| panic!("missing {tid} at head {head}"));
+                assert_eq!(
+                    ticket.priority,
+                    (10 * j) as i32,
+                    "completed round ticket {tid} priority mismatch at head {head}"
+                );
+            }
+            if r >= 2 {
+                let k = q + 1;
+                let tid = TicketId::new(format!("T-{k}")).expect("ticket id");
+                let ticket = view
+                    .tickets
+                    .get(&tid)
+                    .unwrap_or_else(|| panic!("missing in-progress {tid} at head {head}"));
+                assert_eq!(
+                    ticket.priority, k as i32,
+                    "in-progress ticket {tid} priority mismatch at head {head}"
+                );
+            }
+
+            for ev in &view.evidence {
+                assert!(
+                    view.tickets.contains_key(&ev.ticket),
+                    "dangling evidence ticket {} at head {head}",
+                    ev.ticket
+                );
+                assert!(
+                    view.artifacts.contains_key(&ev.artifact),
+                    "dangling evidence artifact {} at head {head}",
+                    ev.artifact
+                );
+            }
+            for j in 1..=exp_evidence {
+                let tid = TicketId::new(format!("T-{j}")).expect("ticket id");
+                let expected_summary = format!("ev-{j}");
+                assert!(
+                    view.evidence
+                        .iter()
+                        .any(|ev| ev.ticket == tid && ev.summary == expected_summary),
+                    "missing evidence {expected_summary} for {tid} at head {head}"
+                );
+            }
+            if r == 2 || r == 3 {
+                let k = q + 1;
+                let tid = TicketId::new(format!("T-{k}")).expect("ticket id");
+                assert!(
+                    !view.evidence.iter().any(|ev| ev.ticket == tid),
+                    "unexpected premature evidence for {tid} at head {head}"
+                );
+            }
+        }
+
+        let (_dir, store) = open_store();
+        let store = Arc::new(store);
+
+        // Empty store: head == 0 and view_with_events returns an empty event vec.
+        let (empty_view, empty_head) = store.view_with_head().expect("empty view_with_head");
+        assert_eq!(empty_head, 0);
+        assert_consistent_snapshot(&empty_view, empty_head);
+        let (ev_view, evs) = store.view_with_events().expect("empty view_with_events");
+        assert!(ev_view.tickets.is_empty());
+        assert!(evs.is_empty());
+
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_store = Arc::clone(&store);
+        let writer_done = Arc::clone(&done);
+
+        let writer = std::thread::spawn(move || {
+            for k in 1..=ROUNDS {
+                let create_events = writer_store
+                    .create_ticket(
+                        TicketKind::Work,
+                        format!("round-{k}"),
+                        None,
+                        None,
+                        Authority::root(),
+                        vec![],
+                        executor(),
+                        vec![],
+                        vec![],
+                        VerificationPolicy::None,
+                        Budget::unlimited(),
+                        retry(),
+                        k as i32,
+                        actor(),
+                    )
+                    .expect("create_ticket");
+                assert_eq!(create_events.len(), 2);
+                let tid = TicketId::new(create_events[0].subject.as_str()).expect("ticket id");
+                assert_eq!(tid.as_str(), format!("T-{k}"));
+
+                let art_events = writer_store
+                    .store_artifact(
+                        ArtifactKind::Report,
+                        "text/plain".into(),
+                        format!("artifact-{k}").into_bytes(),
+                        serde_json::json!({ "round": k }),
+                        Some(tid.clone()),
+                        actor(),
+                    )
+                    .expect("store_artifact");
+                assert_eq!(art_events.len(), 1);
+                let art_id = ArtifactId::new(art_events[0].subject.as_str()).expect("artifact id");
+
+                let ev_events = writer_store
+                    .attach_evidence(
+                        &tid,
+                        EvidenceKind::Review,
+                        &art_id,
+                        format!("ev-{k}"),
+                        actor(),
+                    )
+                    .expect("attach_evidence");
+                assert_eq!(ev_events.len(), 1);
+
+                let upd_events = writer_store
+                    .update_ticket(
+                        &tid,
+                        serde_json::json!({ "priority": (10 * k) as i32 }),
+                        actor(),
+                    )
+                    .expect("update_ticket");
+                assert_eq!(upd_events.len(), 1);
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+
+        let mut reads = 0usize;
+        while !done.load(Ordering::Acquire) {
+            let (view, head) = store.view_with_head().expect("concurrent view_with_head");
+            assert_consistent_snapshot(&view, head);
+            reads += 1;
+        }
+        writer.join().expect("writer thread");
+        assert!(reads > 0, "expected concurrent view_with_head reads");
+
+        let (final_view, final_head) = store.view_with_head().expect("final view_with_head");
+        assert_eq!(final_head, FINAL_HEAD);
+        assert_consistent_snapshot(&final_view, final_head);
+
+        let (events_view, all_events) = store.view_with_events().expect("final view_with_events");
+        assert_eq!(all_events.len() as u64, FINAL_HEAD);
+        assert_consistent_snapshot(&events_view, FINAL_HEAD);
     }
 }

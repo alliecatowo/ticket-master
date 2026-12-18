@@ -269,6 +269,15 @@ impl ActivityIndex {
     }
 }
 
+pub(super) fn evidence_line(evidence: &tm_core::Evidence) -> String {
+    format!(
+        "{} {}: {}",
+        evidence.artifact,
+        format!("{:?}", evidence.kind).to_ascii_lowercase(),
+        one_line(&evidence.summary)
+    )
+}
+
 /// Make event-derived text safe for one row: control/escape sequences stripped, every run of
 /// whitespace (newlines included) collapsed to one space.
 pub fn one_line(text: &str) -> String {
@@ -565,14 +574,7 @@ pub fn overviews(
                     .evidence
                     .iter()
                     .filter(|e| e.ticket == t.id)
-                    .map(|e| {
-                        format!(
-                            "{} {}: {}",
-                            e.artifact,
-                            format!("{:?}", e.kind).to_ascii_lowercase(),
-                            one_line(&e.summary)
-                        )
-                    })
+                    .map(evidence_line)
                     .collect(),
                 created: t.created,
                 updated: t.updated,

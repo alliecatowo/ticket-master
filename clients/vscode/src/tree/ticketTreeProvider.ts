@@ -9,7 +9,7 @@ export class TmTreeItem extends vscode.TreeItem {
     if (node.kind === "ticket") {
       this.description = node.badge.text;
       this.iconPath = new vscode.ThemeIcon(node.badge.icon);
-      this.contextValue = "ticket";
+      this.contextValue = node.state === "submitted" ? "ticket.submitted" : "ticket";
       this.command = {
         command: "ticketmaster.openTicket",
         title: "Open Ticket",

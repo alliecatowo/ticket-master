@@ -22,6 +22,9 @@ pub struct Pty {
     /// the still-running child.
     #[allow(dead_code)]
     pair: PtyPair,
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    initial_local_flags: Option<u128>,
     child: Box<dyn Child + Send + Sync>,
     output: Arc<Mutex<Vec<u8>>>,
     consumed: usize,
@@ -45,6 +48,12 @@ impl Pty {
                 pixel_height: 0,
             })
             .map_err(|e| std::io::Error::other(format!("opening a pty: {e}")))?;
+
+        #[cfg(unix)]
+        let initial_local_flags = pair
+            .master
+            .get_termios()
+            .map(|t| u128::from(t.local_flags.bits()));
 
         let child = pair
             .slave
@@ -84,12 +93,36 @@ impl Pty {
 
         Ok(Pty {
             pair,
+            #[cfg(unix)]
+            initial_local_flags,
             child,
             output,
             consumed: 0,
             parser: vt100::Parser::new(rows, cols, 0),
             writer,
         })
+    }
+
+    /// Resize the real PTY and its emulator while the child is suspended.
+    #[allow(dead_code)]
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let _ = self.screen();
+        self.pair
+            .master
+            .resize(PtySize {
+                cols,
+                rows,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("resize PTY");
+        self.parser.screen_mut().set_size(rows, cols);
+    }
+
+    /// Inspect transient escape sequences that do not survive in the final frame.
+    #[allow(dead_code)]
+    pub fn transcript(&self) -> String {
+        String::from_utf8_lossy(&self.output.lock().expect("PTY output")).into_owned()
     }
 
     /// The child's rendered screen right now, as plain text lines.
@@ -153,12 +186,45 @@ impl Pty {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    /// Compare the real tty's local modes (including echo and canonical input)
+    /// with the state before the child started, independent of screen escapes.
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    pub fn local_modes_restored(&self) -> bool {
+        let initial = self.initial_local_flags.expect("initial PTY flags");
+        let current = self.pair.master.get_termios().expect("current PTY flags");
+        u128::from(current.local_flags.bits()) == initial
+    }
+
+    /// The OS process id of the child spawned inside this PTY, if available.
+    #[allow(dead_code)]
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
     /// Whether the terminal is currently showing the alternate screen (a TUI is up). After a
     /// clean exit this must be false: the TUI restored the shell's own screen.
     #[allow(dead_code)]
     pub fn alternate_screen(&mut self) -> bool {
         let _ = self.screen();
         self.parser.screen().alternate_screen()
+    }
+
+    /// Whether bracketed paste mode is currently active on the PTY screen.
+    #[allow(dead_code)]
+    pub fn bracketed_paste(&mut self) -> bool {
+        let _ = self.screen();
+        self.parser.screen().bracketed_paste()
+    }
+
+    /// Whether mouse capture protocol is currently active on the PTY screen.
+    #[allow(dead_code)]
+    pub fn mouse_capture(&mut self) -> bool {
+        let _ = self.screen();
+        !matches!(
+            self.parser.screen().mouse_protocol_mode(),
+            vt100::MouseProtocolMode::None
+        )
     }
 
     /// Wait until the child has written nothing new for `quiet`, bounded by `timeout` — for
