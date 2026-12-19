@@ -31,7 +31,8 @@ asset with `curl`, verifies its `.sha256`, and installs into
 `${PREFIX:-$HOME/.local}` (`bin/tm`, `share/tm/web`).
 
 The script also checks the build provenance attestation when an authenticated `gh` is available,
-and only warns if it cannot. Set `TM_REQUIRE_ATTESTATION=1` to refuse to install in that case.
+and only warns if it cannot. The `.sha256` comes from
+the same release as the tarball, so it detects corruption, not tampering. Set `TM_REQUIRE_ATTESTATION=1` to refuse to install in that case.
 
 To install from a tarball you already have — e.g. one built locally with `mise run release`, or
 downloaded by hand — pass its path instead of downloading:

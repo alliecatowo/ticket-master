@@ -43,10 +43,19 @@ cat >"$work/stub/curl" <<'STUB'
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift ;;
+    -w) effective=1; shift ;;
     https://*) url="$1" ;;
   esac
   shift
 done
+if [ -n "${effective:-}" ]; then
+  printf '%s' "${url%/latest}/tag/v9.9.9"
+  exit 0
+fi
+case "$url" in
+  */releases/download/v9.9.9/*) ;;
+  *) exit 22 ;;
+esac
 case "$url" in
   *.sha256) src="$FIXTURES/asset.sha256" ;;
   *) src="$FIXTURES/asset" ;;
@@ -72,6 +81,19 @@ download "$work/d2" || { cat "$work/out" >&2; fail "anonymous download install f
 # required attestation that cannot be verified -> refused
 if (export TM_REQUIRE_ATTESTATION=1; download "$work/d3"); then fail "installed without the required attestation"; fi
 refused "$work/d3"
+
+# gh not installed at all: PATH holds only the stub curl and the tools the script needs
+mkdir "$work/nogh"
+# (each wrapper restores the real PATH, since some tools are themselves shims that need it)
+for tool in uname mktemp tar gzip shasum sha256sum awk find head mkdir cp chmod mv rm; do
+  real="$(command -v "$tool")" || continue
+  printf '#!/bin/sh\nPATH="%s"; export PATH\nexec "%s" "$@"\n' "$PATH" "$real" >"$work/nogh/$tool"
+done
+chmod 755 "$work/nogh"/*
+cp "$work/stub/curl" "$work/nogh/curl"
+PATH="$work/nogh" FIXTURES="$work/release" PREFIX="$work/d5" /bin/sh "$here/install.sh" >"$work/out" 2>&1 ||
+  { cat "$work/out" >&2; fail "install without gh failed"; }
+[ -x "$work/d5/bin/tm" ] || fail "binary missing after install without gh"
 
 # corrupt asset -> refused
 echo corrupt >>"$work/release/asset"

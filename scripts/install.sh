@@ -3,7 +3,8 @@
 #
 # The release assets are public, so downloading them uses plain `curl`: no `gh` CLI and no GitHub
 # login needed. Every install verifies the tarball's .sha256. Verifying the build provenance
-# attestation additionally needs an authenticated `gh`; see TM_REQUIRE_ATTESTATION below.
+# attestation additionally needs an authenticated `gh`; see TM_REQUIRE_ATTESTATION below. The .sha256
+# comes from the same release as the tarball, so on its own it detects corruption, not tampering.
 #
 # Usage:
 #   scripts/install.sh                    Download the release asset matching this OS/arch from
@@ -62,7 +63,9 @@ Usage:
   scripts/install.sh <path/to/tarball>  Install from a local release tarball.
 
 Env:
-  PREFIX   install prefix (default: $HOME/.local)
+  PREFIX                          install prefix (default: $HOME/.local)
+  TM_REQUIRE_ATTESTATION=1        refuse a download whose build provenance cannot be verified
+  TM_INSTALL_ALLOW_UNVERIFIED=1   install a local tarball that has no .sha256
 EOF
 }
 
@@ -178,14 +181,25 @@ verify_attestation() {
   elif [ "${TM_REQUIRE_ATTESTATION:-}" = "1" ]; then
     die "could not verify a build provenance attestation for $1 (TM_REQUIRE_ATTESTATION=1 needs an authenticated gh and an attested release)"
   else
-    log "warning: could not verify a build provenance attestation for $1 (needs an authenticated gh; releases up to v0.1.2 have none). Set TM_REQUIRE_ATTESTATION=1 to make this fatal"
+    log "warning: could not verify a build provenance attestation for $1 (needs an authenticated gh; releases up to v0.1.2 have none). The checksum only detects corruption, not tampering. Set TM_REQUIRE_ATTESTATION=1 to make this fatal"
   fi
 }
 
-# Fetches one asset of the latest release into a directory, without credentials.
+# Sets $tag to the latest release's tag by following the /releases/latest redirect. Resolved once,
+# so the tarball and its checksum can't come from two different releases.
+resolve_latest_tag() {
+  latest="$(curl -fsSL --proto '=https' --retry 3 -o /dev/null -w '%{url_effective}' \
+    "https://github.com/${repo}/releases/latest")" || die "could not reach the ${repo} releases page"
+  case "$latest" in
+    */releases/tag/*) tag="${latest##*/}" ;;
+    *) die "no published release found in ${repo} (see docs/install.md for a source install)" ;;
+  esac
+}
+
+# Fetches one asset of release $tag into a directory, without credentials.
 fetch_asset() {
   curl -fsSL --proto '=https' --retry 3 -o "$2/$1" \
-    "https://github.com/${repo}/releases/latest/download/$1"
+    "https://github.com/${repo}/releases/download/${tag}/$1"
 }
 
 download_latest() {
@@ -197,7 +211,8 @@ download_latest() {
   new_tmp_dir
   work="$new_dir"
 
-  log "Downloading ${asset} from the latest ${repo} release..."
+  resolve_latest_tag
+  log "Downloading ${asset} from ${repo} ${tag}..."
   fetch_asset "$asset" "$work" ||
     die "could not download ${asset} from ${repo} (no asset for ${triple}, or a network error; see docs/install.md for a source install)"
   fetch_asset "${asset}.sha256" "$work" ||
