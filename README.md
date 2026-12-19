@@ -7,6 +7,7 @@
 [![CI](https://github.com/alliecatowo/ticket-master/actions/workflows/ci.yml/badge.svg)](https://github.com/alliecatowo/ticket-master/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/alliecatowo/ticket-master)](https://github.com/alliecatowo/ticket-master/releases/latest)
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)](#-license)
+[![Homebrew](https://img.shields.io/badge/homebrew-alliecatowo%2Ftap-orange)](https://github.com/alliecatowo/homebrew-tap/blob/main/Formula/ticket-master.rb)
 
 Chat with an agent live in your terminal — then hand follow-up work to background
 workers as **tickets**, review their submissions, and keep shipping.
