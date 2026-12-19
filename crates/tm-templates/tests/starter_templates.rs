@@ -5,13 +5,15 @@
 //! and the only way to catch that is to actually build it (`SPEC.md` §27.2). `--offline` in each
 //! `verify.toml` keeps this test network-free and deterministic, per this workspace's hygiene
 //! rule against network access in tests: every dependency each starter template needs is already
-//! warm in the local Cargo registry cache. CI also runs this suite with a fresh
-//! Cargo home populated by `cargo fetch --locked` from the workspace.
+//! warm in the local Cargo registry cache. CI also runs this suite through
+//! `scripts/starter-proof.sh`, against a fresh Cargo home populated by `cargo fetch --locked`
+//! from the workspace.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
+use tm_context::command::CommandCache;
 use tm_templates::verify::{self, MemoryCommandCache, ProcessCommandExecutor};
 use tm_templates::{apply, Template};
 use tm_types::{Authority, CounterIds, FixedClock, ParticipantId, PatternSet, ShellAuthority};
@@ -132,6 +134,52 @@ fn starter_rust_lib_scaffolds_and_verifies() {
         "Demo rust-lib scaffold from tm-templates' CI proof".to_string(),
     );
     scaffold_and_verify("rust-lib", params);
+}
+
+/// The negative control for the isolated proof: a scaffold that reaches for a crate the workspace
+/// lockfile does not pin must fail to resolve offline. Without this, a proof that silently ran
+/// against a warm Cargo home would look the same as an isolated one.
+#[test]
+#[ignore = "needs a Cargo home holding only the workspace lockfile: scripts/starter-proof.sh"]
+fn undeclared_dependency_fails_offline() {
+    const UNDECLARED: &str = "humantime";
+    let template = Template::load(&starter_dir("rust-lib")).expect("loads rust-lib");
+    let dest = tempfile::tempdir().expect("tempdir");
+    let params = BTreeMap::from([
+        ("project_name".to_string(), "demo-undeclared".to_string()),
+        ("description".to_string(), "Negative control".to_string()),
+    ]);
+    apply(&template, &params, dest.path()).expect("applies rust-lib");
+
+    let manifest = dest.path().join("Cargo.toml");
+    let mut contents = std::fs::read_to_string(&manifest).expect("reads Cargo.toml");
+    contents.push_str(&format!("\n[dependencies]\n{UNDECLARED} = \"2\"\n"));
+    std::fs::write(&manifest, contents).expect("writes Cargo.toml");
+
+    let verify_spec = verify::load(&template.verify_path()).expect("loads verify.toml");
+    let cache = MemoryCommandCache::new();
+    let report = verify::run(
+        &verify_spec,
+        dest.path(),
+        &cargo_authority(),
+        &cache,
+        &ProcessCommandExecutor,
+        &FixedClock::epoch(),
+        &CounterIds::new(),
+        &ParticipantId::system(),
+    )
+    .expect("runs the checks");
+
+    let build = &report.outcomes[0].result;
+    assert_ne!(build.exit_code, 0, "an undeclared dependency built offline");
+    let stderr = cache
+        .read_artifact(&build.stderr_artifact)
+        .expect("reads build stderr");
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(
+        stderr.contains(&format!("no matching package named `{UNDECLARED}`")),
+        "build failed for another reason: {stderr}"
+    );
 }
 
 /// The repo-root `templates/templates.toml` registry pins each starter template's content

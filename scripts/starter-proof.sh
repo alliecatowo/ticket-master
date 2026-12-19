@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Prove that every starter template builds offline from nothing but the crates the workspace
+# lockfile pins (SPEC.md §27.3).
+#
+# The test harness is compiled with the normal Cargo home, so it reuses what the workspace build
+# already compiled: a different Cargo home moves every registry source path and rebuilds all of
+# them. Only the harness *runs* against the fresh home, which is the one its scaffold builds
+# inherit; each scaffold still compiles into its own temporary target directory.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+fresh_home="$(mktemp -d)"
+trap 'rm -rf -- "$fresh_home"' EXIT
+
+CARGO_HOME="$fresh_home" cargo fetch --locked
+
+messages="$fresh_home/build-messages.json"
+cargo test --locked --offline -j 2 -p tm-templates --test starter_templates --no-run \
+    --message-format=json-render-diagnostics >"$messages"
+harness="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "starter_templates")
+    | .executable // empty' "$messages")"
+
+# --include-ignored adds the negative control, which only holds against the fresh home.
+CARGO_HOME="$fresh_home" "$harness" --include-ignored

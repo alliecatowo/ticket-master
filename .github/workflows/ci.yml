@@ -116,12 +116,7 @@ jobs:
         if: env.RUN == 'true' || env.HYGIENE == 'true'
       - name: Verify starter templates from the workspace lockfile cache
         if: env.RUN == 'true'
-        run: |
-          CARGO_HOME="$(mktemp -d)"
-          export CARGO_HOME
-          trap 'rm -rf -- "$CARGO_HOME"' EXIT
-          cargo fetch --locked
-          cargo test --locked --offline -j 2 -p tm-templates --test starter_templates
+        run: scripts/starter-proof.sh
 
   audit:
     needs: [changes]
