@@ -85,8 +85,8 @@ for the full guide: upgrading, uninstalling, and installing from a local tarball
 <details>
 <summary><b>Option B — build from source</b></summary>
 
-Build with the Rust toolchain pinned in `rust-toolchain.toml`, the one CI and releases use
-([`mise`](https://mise.jdx.dev/) provides it: `mise install`):
+Needs Rust 1.98.1 or newer: it is what CI and releases build with (`rust-toolchain.toml`), and
+older compilers are untested. [`mise`](https://mise.jdx.dev/) installs the tools: `mise install`.
 
 ```sh
 git clone https://github.com/alliecatowo/ticket-master.git && cd ticket-master
@@ -112,7 +112,7 @@ cargo install --git https://github.com/alliecatowo/ticket-master --locked tm-cli
 <details open>
 <summary><b>Prerequisites</b></summary>
 
-- To build from source, the Rust toolchain pinned in `rust-toolchain.toml` (managed via [`mise`](https://mise.jdx.dev/): `mise install`)
+- To build from source, Rust 1.98.1 or newer ([`mise`](https://mise.jdx.dev/): `mise install`)
 - One configured provider — e.g. `ANTHROPIC_API_KEY`, or the DevPass trio
   (`DEVPASS_API_KEY` + `DEVPASS_BASE_URL` + `DEVPASS_MODEL`). See [`docs/providers.md`](docs/providers.md).
 
