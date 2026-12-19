@@ -123,6 +123,9 @@ mise run build            # build just the `tm` binary
 ./target/debug/tm         # open the TUI on the chat
 ```
 
+The commands below assume `tm` is on your `PATH`, as it is after a Homebrew install. From a source
+checkout, run `./target/debug/tm` instead, or install it with `cargo install --locked --path crates/tm-cli`.
+
 | Want… | Run… |
 | --- | --- |
 | One-shot scriptable turn | `tm -p "explain this repo"` |
@@ -147,7 +150,7 @@ When stderr is a terminal, `tm` waits until the screen closes to print the first
 | `/help` | Keyboard shortcuts |
 | `/clear`, `/resume`, `/compact` | Fresh chat · continue a past one · summarize to free context |
 | `/model [name]` | Show or switch the model |
-| `/level fast|deep` | Choose the fast or deep chat role |
+| `/level fast\|deep` | Choose the fast or deep chat role |
 | `/connect`, `/provider`, `/config` | Set up providers, inspect routing, and view harness settings |
 | `/status` | Model, provider, directory, mode and ticket |
 | `/cost` | Tokens this session used, turn by turn |
