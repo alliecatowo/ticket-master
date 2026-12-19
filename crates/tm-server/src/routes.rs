@@ -906,9 +906,12 @@ async fn transition_ticket(
 ) -> Result<Json<Value>, ServerError> {
     let events = match body {
         TransitionRequest::Activate { actor } => state.store.activate(&id, actor)?,
-        TransitionRequest::Trigger { trigger, actor } => {
-            state.store.transition(&id, trigger, actor)?
-        }
+        TransitionRequest::Trigger { trigger, actor } => match trigger {
+            // `Store::transition` refuses a cancel; this route has always accepted it, so it
+            // goes to the path that checks authority and ends the lease.
+            Trigger::Cancel => state.store.cancel(&id, None, actor)?,
+            _ => state.store.transition(&id, trigger, actor)?,
+        },
         TransitionRequest::Submit {
             summary,
             evidence,
@@ -2140,6 +2143,23 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(status_of(err), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn a_generic_cancel_trigger_still_cancels_the_ticket() {
+        let (_dir, state) = test_state();
+        let id = make_ready_ticket(&state).await;
+        let _ = transition_ticket(
+            State(state.clone()),
+            ApiPath(id.clone()),
+            ApiJson(TransitionRequest::Trigger {
+                trigger: Trigger::Cancel,
+                actor: ParticipantId::new("human:alice").unwrap(),
+            }),
+        )
+        .await
+        .expect("generic cancel trigger");
+        assert!(state.store.is_cancelled(&id).unwrap());
     }
 
     async fn make_ready_ticket(state: &AppState) -> TicketId {
