@@ -12,7 +12,7 @@ release, or from source with `cargo install --git`.
 - macOS or Linux.
 - Each GitHub release ships `tm-<target>.tar.gz` for `aarch64-apple-darwin`, `x86_64-apple-darwin`,
   `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`, and Homebrew installs the right one.
-- For the source install: Rust 1.98.1 or newer (what CI builds with), and C and C++ compilers (SQLite is built from source).
+- For the source install: Rust 1.85+ and C and C++ compilers (SQLite is built from source).
 - At least one configured model provider to run a turn; see [Providers](@/reference/providers.md).
 
 ## Homebrew (macOS and Linux)
