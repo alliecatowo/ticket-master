@@ -490,8 +490,13 @@ async fn read_cancelled(store: &Arc<Store>, ticket: &TicketId) -> Option<bool> {
     }
 }
 
-/// A single check, for callers that will look again or whose write is refused anyway: every
-/// write a run can make is refused for a cancelled ticket inside its own transaction.
+/// A single check, for callers that will look again or whose write is refused anyway.
+///
+/// An unreadable store counts as "not cancelled" (fail open) on purpose. Cancellation is enforced
+/// by the store, not by this read: state changes, artifacts and evidence from a run are all
+/// refused for a cancelled ticket inside the writing transaction. A missed read therefore only
+/// delays stopping the worker until the next poll, whereas failing closed would throw away the
+/// finished work of a ticket nobody cancelled whenever the database was briefly busy.
 async fn ticket_cancelled(store: &Arc<Store>, ticket: &TicketId) -> bool {
     read_cancelled(store, ticket).await.unwrap_or(false)
 }
