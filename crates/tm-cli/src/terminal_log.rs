@@ -51,8 +51,8 @@ fn route(
 ) -> io::Result<usize> {
     // Keep the routing lock through a direct write. Otherwise a worker
     // could choose stderr, pause, then write after the UI has entered.
-    let mut route = lock(pending);
-    match route.as_mut() {
+    let mut guard = lock(pending);
+    match guard.as_mut() {
         Some(log) => {
             log.record(bytes);
             Ok(bytes.len())
@@ -65,8 +65,9 @@ fn route(
 fn replay(pending: &Mutex<Option<Pending>>, out: &mut impl Write) {
     // Keep the routing lock until the last buffered byte is out. Otherwise a
     // worker could see live routing and write a newer record ahead of them.
-    let mut route = lock(pending);
-    if let Some(log) = route.take() {
+    // If `out` stalls, loggers wait here, as they would on any direct write.
+    let mut guard = lock(pending);
+    if let Some(log) = guard.take() {
         let _ = out.write_all(&log.bytes);
         if log.truncated {
             let _ = writeln!(
