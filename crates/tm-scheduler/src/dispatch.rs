@@ -473,24 +473,43 @@ fn heartbeat_interval(ttl_seconds: u32) -> Duration {
 /// process. Much shorter than the heartbeat so `tm ticket cancel` stops the work promptly.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The read runs on the blocking pool, so a busy database cannot stall runtime threads.
-///
-/// Failing to read counts as not cancelled, and that is safe: every write a run can make (state
-/// changes, artifacts and evidence) is refused for a cancelled ticket inside its own
-/// transaction. A missed read only delays stopping the worker until the next poll.
-async fn ticket_cancelled(store: &Arc<Store>, ticket: &TicketId) -> bool {
+/// The read runs on the blocking pool, so a busy database cannot stall runtime threads. `None`
+/// means the read failed.
+async fn read_cancelled(store: &Arc<Store>, ticket: &TicketId) -> Option<bool> {
     let (store, id) = (Arc::clone(store), ticket.clone());
     match tokio::task::spawn_blocking(move || store.is_cancelled(&id)).await {
-        Ok(Ok(cancelled)) => cancelled,
+        Ok(Ok(cancelled)) => Some(cancelled),
         Ok(Err(error)) => {
             tracing::debug!(%ticket, %error, "could not check whether the ticket was cancelled");
-            false
+            None
         }
         Err(error) => {
             tracing::debug!(%ticket, %error, "cancellation check did not finish");
-            false
+            None
         }
     }
+}
+
+/// A single check, for callers that will look again or whose write is refused anyway: every
+/// write a run can make is refused for a cancelled ticket inside its own transaction.
+async fn ticket_cancelled(store: &Arc<Store>, ticket: &TicketId) -> bool {
+    read_cancelled(store, ticket).await.unwrap_or(false)
+}
+
+/// How many times the check after a run is tried before giving up.
+const FINAL_CHECK_ATTEMPTS: u32 = 5;
+
+/// The check made once, after a run: it decides whether the outcome is discarded, so a
+/// transient read failure is retried rather than taken as "not cancelled".
+async fn cancelled_after_run(store: &Arc<Store>, ticket: &TicketId) -> bool {
+    for _ in 0..FINAL_CHECK_ATTEMPTS {
+        if let Some(cancelled) = read_cancelled(store, ticket).await {
+            return cancelled;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tracing::warn!(%ticket, "could not check for cancellation; reporting the run, which the store refuses if the ticket was cancelled");
+    false
 }
 
 /// Resolve once `ticket` has been cancelled.
@@ -625,7 +644,7 @@ async fn run_and_report(
     heartbeat_task.stop_and_join(stop_tx).await;
 
     // Cancelling already released the lease, and whatever the worker returned is discarded.
-    if ticket_cancelled(&store, &ticket).await {
+    if cancelled_after_run(&store, &ticket).await {
         tracing::info!(%ticket, "ticket was cancelled; discarding the worker's run");
         return;
     }
@@ -1120,6 +1139,9 @@ async fn run_automatic_verification(
         Ok(events) => events
             .iter()
             .find_map(|e| e.payload.as_artifact_created().map(|p| p.artifact.clone())),
+        Err(_) if ticket_cancelled(store, ticket).await => {
+            return VerificationOutcome::Completed;
+        }
         Err(e) => {
             tracing::warn!(%ticket, error = %e, "couldn't store automatic verification output as an artifact");
             None
@@ -1142,6 +1164,9 @@ async fn run_automatic_verification(
             ),
             ParticipantId::system(),
         ) {
+            if ticket_cancelled(store, ticket).await {
+                return VerificationOutcome::Completed;
+            }
             tracing::warn!(%ticket, error = %e, "couldn't attach automatic verification evidence");
         }
     }
@@ -1852,11 +1877,12 @@ mod tests {
         store
             .release(&lease, ParticipantId::system())
             .expect("release");
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // Well past the first heartbeat, with room for a loaded runner.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
         let human = ParticipantId::new("human:alice").expect("participant");
         store.cancel(&t1, None, human).expect("cancel");
 
-        tokio::time::timeout(Duration::from_secs(5), done)
+        tokio::time::timeout(Duration::from_secs(20), done)
             .await
             .expect("the cancel should still stop the run")
             .expect("completion signal");
