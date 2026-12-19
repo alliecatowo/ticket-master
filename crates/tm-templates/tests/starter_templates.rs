@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
-use tm_context::command::CommandCache;
 use tm_templates::verify::{self, MemoryCommandCache, ProcessCommandExecutor};
 use tm_templates::{apply, Template};
 use tm_types::{Authority, CounterIds, FixedClock, ParticipantId, PatternSet, ShellAuthority};
@@ -157,28 +156,22 @@ fn undeclared_dependency_fails_offline() {
     std::fs::write(&manifest, contents).expect("writes Cargo.toml");
 
     let verify_spec = verify::load(&template.verify_path()).expect("loads verify.toml");
-    let cache = MemoryCommandCache::new();
-    let report = verify::run(
+    let error = verify::run(
         &verify_spec,
         dest.path(),
         &cargo_authority(),
-        &cache,
+        &MemoryCommandCache::new(),
         &ProcessCommandExecutor,
         &FixedClock::epoch(),
         &CounterIds::new(),
         &ParticipantId::system(),
     )
-    .expect("runs the checks");
+    .expect_err("an undeclared dependency built offline")
+    .to_string();
 
-    let build = &report.outcomes[0].result;
-    assert_ne!(build.exit_code, 0, "an undeclared dependency built offline");
-    let stderr = cache
-        .read_artifact(&build.stderr_artifact)
-        .expect("reads build stderr");
-    let stderr = String::from_utf8_lossy(&stderr);
     assert!(
-        stderr.contains(&format!("no matching package named `{UNDECLARED}`")),
-        "build failed for another reason: {stderr}"
+        error.contains(&format!("no matching package named `{UNDECLARED}`")),
+        "build failed for another reason: {error}"
     );
 }
 
