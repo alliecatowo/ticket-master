@@ -1128,9 +1128,8 @@ impl Store {
     /// `LeaseExpired`/`Released` are normally driven by [`Store::expire_leases`]/
     /// [`Store::release`] instead of called directly).
     ///
-    /// [`Trigger::Cancel`] ends the ticket's leases and records `ticket.cancelled` (with no
-    /// reason), as [`Store::cancel`] does. Like every trigger here it makes no authority check;
-    /// surfaces acting for a user or an agent call [`Store::cancel`].
+    /// [`Trigger::Cancel`] is refused here: cancelling checks authority and ends the ticket's
+    /// leases, which only [`Store::cancel`] does.
     ///
     /// # Errors
     /// `TmError::InvalidTransition` if [`crate::machine::transition`] rejects `(current, trigger)`.
@@ -1140,15 +1139,17 @@ impl Store {
         trigger: Trigger,
         actor: ParticipantId,
     ) -> tm_types::Result<Vec<Event>> {
+        if trigger == Trigger::Cancel {
+            return Err(TmError::InvalidTransition(format!(
+                "{ticket} can only be cancelled through Store::cancel"
+            )));
+        }
         let ticket = ticket.clone();
         self.run_command(move |view| {
             let t = view
                 .tickets
                 .get(&ticket)
                 .ok_or_else(|| TmError::not_found("ticket", &ticket))?;
-            if trigger == Trigger::Cancel {
-                return cancel_drafts(view, t, None, actor);
-            }
             let to = machine::transition(t.state, trigger)
                 .map_err(|e| TmError::InvalidTransition(e.to_string()))?;
             Ok(vec![state_changed_draft(&ticket, t.state, to, actor)])
@@ -7923,29 +7924,17 @@ mod tests {
     }
 
     #[test]
-    fn transition_cancel_ends_the_lease_and_records_the_cancellation() {
+    fn transition_refuses_cancel() {
         let (_dir, store) = open_store();
         let ticket = create_root_ticket(&store);
-        store.activate(&ticket, actor()).expect("activate");
-        let worker = ParticipantId::new("agent:builtin/worker").unwrap();
-        store
-            .acquire_lease(
-                &ticket,
-                worker.clone(),
-                Authority::root(),
-                vec![],
-                60,
-                worker,
-            )
-            .expect("lease");
 
-        let events = store
-            .transition(&ticket, Trigger::Cancel, ParticipantId::system())
-            .expect("cancel");
-
-        assert!(events
-            .iter()
-            .any(|e| e.kind == tm_events::EventKind::TicketCancelled));
-        assert!(store.view().expect("view").leases.is_empty());
+        assert!(matches!(
+            store.transition(&ticket, Trigger::Cancel, ParticipantId::system()),
+            Err(TmError::InvalidTransition(_))
+        ));
+        assert_eq!(
+            store.view().expect("view").tickets[&ticket].state,
+            TicketState::Draft
+        );
     }
 }

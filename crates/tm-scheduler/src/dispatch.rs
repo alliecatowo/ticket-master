@@ -482,6 +482,13 @@ fn ticket_cancelled(store: &Store, ticket: &TicketId) -> bool {
     })
 }
 
+/// Resolve once `ticket` has been cancelled.
+async fn wait_for_cancel(store: &Store, ticket: &TicketId) {
+    while !ticket_cancelled(store, ticket) {
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+    }
+}
+
 /// The background task body: compile the pack, run the executor while a heartbeat task keeps
 /// the lease alive, then report the outcome (or release the lease cleanly if cancelled by
 /// cooperative shutdown).
@@ -563,10 +570,18 @@ async fn run_and_report(
                         // Heartbeat the exact lease this run acquired, never one re-derived
                         // from a live view: if ours has ended, a lease now on this ticket
                         // belongs to another run.
-                        if store.heartbeat(&lease_id, holder.clone()).is_err() {
+                        match store.heartbeat(&lease_id, holder.clone()) {
+                            Ok(_) => {}
                             // The lease is gone (expired, released or cancelled); nothing left
                             // to keep alive. The run goes on, so keep watching for a cancel.
-                            beating = false;
+                            Err(
+                                tm_types::TmError::NotFound { .. }
+                                | tm_types::TmError::LeaseExpired(_),
+                            ) => beating = false,
+                            // Anything else, such as a busy database, may pass: try again.
+                            Err(error) => {
+                                tracing::warn!(%ticket, %error, "lease heartbeat failed; will retry");
+                            }
                         }
                     }
                 }
@@ -1045,7 +1060,13 @@ async fn run_automatic_verification(
             ));
             continue;
         }
-        match run_verification_command(program, args, root, shutdown_rx).await {
+        // Dropping the command future on cancel uses the same teardown as dropping the run.
+        let run = tokio::select! {
+            biased;
+            () = wait_for_cancel(store, ticket) => return VerificationOutcome::Completed,
+            run = run_verification_command(program, args, root, shutdown_rx) => run,
+        };
+        match run {
             CommandRunOutcome::Cancelled => {
                 tracing::info!(
                     %ticket,
@@ -1826,6 +1847,56 @@ mod tests {
             .expect("the cancel should still stop the run")
             .expect("completion signal");
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_ticket_stops_its_verification_command() {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::epoch());
+        let (dir, store) = open_store(clock);
+        let marker = dir.path().join("started");
+        let ticket = create_ready_ticket_with_success(
+            &store,
+            vec![Predicate::CommandSucceeds {
+                command: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    format!("touch '{}'; exec sleep 60", marker.display()),
+                ],
+            }],
+        );
+        let executor =
+            SucceedingExecutor::new_submitting_mid_run("verify-ticket-cancel", store.clone());
+        let mut registry = ExecutorRegistry::new(executor.clone());
+        registry.register(Role::CoderFast, executor);
+        let dispatcher = ExecutorDispatcher::new(
+            store.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(FixedContextPack),
+            registry,
+            Some(dir.path().to_path_buf()),
+        );
+        let t = store.view().expect("view").tickets[&ticket].clone();
+        let (_events, done) = dispatcher
+            .dispatch_with_completion(&ticket, &t, 60, ParticipantId::system())
+            .expect("dispatch");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("verification command should start");
+
+        let human = ParticipantId::new("human:alice").expect("participant");
+        store.cancel(&ticket, None, human).expect("cancel");
+
+        tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .expect("cancel should end the verification command")
+            .expect("completion signal");
+        let view = store.view().expect("view");
+        assert_eq!(view.tickets[&ticket].state, TicketState::Cancelled);
+        assert!(view.tickets[&ticket].failures.is_empty());
     }
 
     #[tokio::test]
