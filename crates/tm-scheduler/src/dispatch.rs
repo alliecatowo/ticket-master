@@ -559,10 +559,9 @@ async fn run_and_report(
                         }
                     }
                     _ = beat.tick() => {
-                        // Heartbeat the exact lease this run acquired, never re-derived from a
-                        // live view: `Store::acquire_lease` keeps prior leases for the same
-                        // ticket around for epoch computation, so "find a lease for this
-                        // ticket" can find a stale, already-expired one on attempt 2+.
+                        // Heartbeat the exact lease this run acquired, never one re-derived
+                        // from a live view: if ours has ended, a lease now on this ticket
+                        // belongs to another run.
                         if store.heartbeat(&lease_id, holder.clone()).is_err() {
                             // The lease is gone (expired, released or cancelled); nothing left
                             // to keep alive.

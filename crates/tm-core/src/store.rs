@@ -604,7 +604,33 @@ fn verify_artifact_blob(path: &Path, hash: &str) -> tm_types::Result<bool> {
     Ok(true)
 }
 
+/// The events that cancel `t`. A cancelled ticket is terminal, so its claim ends in the same
+/// transaction: a lease left behind would keep its resource claims held and keep accepting
+/// heartbeats.
+fn cancel_drafts(
+    view: &ProjectView,
+    t: &Ticket,
+    reason: Option<String>,
+    actor: ParticipantId,
+) -> tm_types::Result<Vec<EventDraft>> {
+    let to = machine::transition(t.state, Trigger::Cancel)
+        .map_err(|e| TmError::InvalidTransition(e.to_string()))?;
+    let mut drafts = lease_end_drafts(view, &t.id, &actor);
+    drafts.push(state_changed_draft(&t.id, t.state, to, actor.clone()));
+    drafts.push(EventDraft::new(
+        actor,
+        Id::from(t.id.clone()),
+        Payload::from(TicketCancelledPayload {
+            ticket: t.id.clone(),
+            reason,
+        }),
+    ));
+    Ok(drafts)
+}
+
 /// The events that end every lease on `ticket` and revert the authority each one granted.
+/// `view.leases` holds only leases not yet released or expired (the materializer deletes the row
+/// on either event), so nothing is ended twice.
 fn lease_end_drafts(
     view: &ProjectView,
     ticket: &TicketId,
@@ -1102,30 +1128,27 @@ impl Store {
     /// `LeaseExpired`/`Released` are normally driven by [`Store::expire_leases`]/
     /// [`Store::release`] instead of called directly).
     ///
-    /// [`Trigger::Cancel`] is handed to [`Store::cancel`] with no reason, so it carries that
-    /// method's authority check: this entry point is not a way around it, including for the
-    /// system actor.
+    /// [`Trigger::Cancel`] ends the ticket's leases and records `ticket.cancelled` (with no
+    /// reason), as [`Store::cancel`] does. Like every trigger here it makes no authority check;
+    /// surfaces acting for a user or an agent call [`Store::cancel`].
     ///
     /// # Errors
-    /// `TmError::InvalidTransition` if [`crate::machine::transition`] rejects `(current, trigger)`;
-    /// `TmError::AuthorityDenied` for a `Cancel` by a non-human actor on a ticket without
-    /// `tickets.cancel`.
+    /// `TmError::InvalidTransition` if [`crate::machine::transition`] rejects `(current, trigger)`.
     pub fn transition(
         &self,
         ticket: &TicketId,
         trigger: Trigger,
         actor: ParticipantId,
     ) -> tm_types::Result<Vec<Event>> {
-        // Cancelling also has to check authority and end the claim, so it has one path.
-        if trigger == Trigger::Cancel {
-            return self.cancel(ticket, None, actor);
-        }
         let ticket = ticket.clone();
         self.run_command(move |view| {
             let t = view
                 .tickets
                 .get(&ticket)
                 .ok_or_else(|| TmError::not_found("ticket", &ticket))?;
+            if trigger == Trigger::Cancel {
+                return cancel_drafts(view, t, None, actor);
+            }
             let to = machine::transition(t.state, trigger)
                 .map_err(|e| TmError::InvalidTransition(e.to_string()))?;
             Ok(vec![state_changed_draft(&ticket, t.state, to, actor)])
@@ -1705,21 +1728,7 @@ impl Store {
                     "{ticket} lacks tickets.cancel authority"
                 )));
             }
-            let to = machine::transition(t.state, Trigger::Cancel)
-                .map_err(|e| TmError::InvalidTransition(e.to_string()))?;
-            // A cancelled ticket is terminal, so its claim ends in the same transaction: a lease
-            // left behind would keep its resource claims held and keep accepting heartbeats.
-            let mut drafts = lease_end_drafts(view, &ticket, &actor);
-            drafts.push(state_changed_draft(&ticket, t.state, to, actor.clone()));
-            drafts.push(EventDraft::new(
-                actor,
-                Id::from(ticket.clone()),
-                Payload::from(TicketCancelledPayload {
-                    ticket: ticket.clone(),
-                    reason: reason.clone(),
-                }),
-            ));
-            Ok(drafts)
+            cancel_drafts(view, t, reason, actor)
         })
     }
 
@@ -2425,8 +2434,10 @@ impl Store {
     /// Attach additional executor evidence while preserving any existing link for the ticket
     /// and artifact. The existence check and append share the same transaction.
     ///
-    /// Returns no events, and records nothing, when the link already exists or the ticket has
-    /// been cancelled: a worker finishing late is expected, not an error.
+    /// Returns no events when the link already exists.
+    ///
+    /// # Errors
+    /// `TmError::conflict` if the ticket has been cancelled; nothing is recorded.
     pub fn attach_executor_evidence_if_missing(
         &self,
         ticket: &TicketId,
@@ -2466,7 +2477,9 @@ impl Store {
                 .ok_or_else(|| TmError::not_found("ticket", ticket))?;
             // A worker that finishes after its ticket was cancelled has nothing to add.
             if explicit_kind.is_none() && t.state == TicketState::Cancelled {
-                return Ok(Vec::new());
+                return Err(TmError::conflict(format!(
+                    "{ticket} was cancelled; late executor evidence is not recorded"
+                )));
             }
             let stored_artifact = view
                 .artifacts
@@ -7878,11 +7891,19 @@ mod tests {
             .expect("artifact.created")
             .artifact
             .clone();
+        // Every write a late worker could make is refused in its own transaction.
+        let head = store.view_with_head().expect("head").1;
+        assert!(matches!(
+            store.attach_executor_evidence_if_missing(&first, &late, "late".into(), worker.clone()),
+            Err(TmError::Conflict(_))
+        ));
         assert!(store
-            .attach_executor_evidence_if_missing(&first, &late, "late".into(), worker.clone())
-            .expect("late evidence is ignored")
-            .is_empty());
-        assert!(store.view().expect("view").evidence.is_empty());
+            .submit(&first, "late".into(), vec![late], worker.clone())
+            .is_err());
+        assert!(store
+            .record_failure(&first, FailureClass::Other, "late".into(), worker.clone())
+            .is_err());
+        assert_eq!(store.view_with_head().expect("head").1, head);
         assert!(matches!(
             store.heartbeat(&lease, worker.clone()),
             Err(TmError::NotFound { .. })
@@ -7900,44 +7921,29 @@ mod tests {
     }
 
     #[test]
-    fn transition_cancel_takes_the_same_path_as_cancel() {
+    fn transition_cancel_ends_the_lease_and_records_the_cancellation() {
         let (_dir, store) = open_store();
-        let agent = ParticipantId::new("agent:builtin/worker").unwrap();
-        let mut authority = Authority::root();
-        authority.tickets.cancel = false;
-        let created = store
-            .create_ticket(
-                TicketKind::Work,
-                "restricted".into(),
-                None,
-                None,
-                authority,
-                vec![],
-                executor(),
-                vec![],
-                vec![],
-                VerificationPolicy::None,
-                Budget::unlimited(),
-                retry(),
-                0,
-                actor(),
-            )
-            .expect("create");
-        let ticket = TicketId::new(created[0].subject.as_str()).expect("ticket id");
-
-        assert!(matches!(
-            store.transition(&ticket, Trigger::Cancel, agent),
-            Err(TmError::AuthorityDenied(_))
-        ));
-        let events = store
-            .transition(
+        let ticket = create_root_ticket(&store);
+        store.activate(&ticket, actor()).expect("activate");
+        let worker = ParticipantId::new("agent:builtin/worker").unwrap();
+        store
+            .acquire_lease(
                 &ticket,
-                Trigger::Cancel,
-                ParticipantId::new("human:alice").expect("participant"),
+                worker.clone(),
+                Authority::root(),
+                vec![],
+                60,
+                worker,
             )
-            .expect("human cancel");
+            .expect("lease");
+
+        let events = store
+            .transition(&ticket, Trigger::Cancel, ParticipantId::system())
+            .expect("cancel");
+
         assert!(events
             .iter()
             .any(|e| e.kind == tm_events::EventKind::TicketCancelled));
+        assert!(store.view().expect("view").leases.is_empty());
     }
 }
