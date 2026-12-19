@@ -82,7 +82,8 @@ function conflictMessage(
       : `${id} is no longer awaiting review (it is now ${stateWord(fresh.ticket.state)}).`;
   }
   const detail = err instanceof Error ? err.message : String(err);
-  return `${detail} Refresh the review before deciding again.`;
+  const cleared = hadRejectDraft ? " Your earlier draft was cleared." : "";
+  return `${detail} Couldn't load the latest review. Refresh before deciding again.${cleared}`;
 }
 
 /** True when keyboard focus fell back to the page (e.g. the focused control was removed). */
@@ -311,7 +312,8 @@ export function TicketActions({
         setMode(null);
         setText("");
         setDraftSubmissionSeq(undefined);
-        const fresh = onRefreshReview ? await onRefreshReview() : null;
+        // A failed refresh must not escape `void run(...)`: the conflict still needs explaining.
+        const fresh = onRefreshReview ? await onRefreshReview().catch(() => null) : null;
         setConflict(conflictMessage(overview.id, fresh, hadRejectDraft, err));
       } else {
         setError(err instanceof Error ? err.message : String(err));
