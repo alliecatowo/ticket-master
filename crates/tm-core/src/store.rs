@@ -2437,7 +2437,9 @@ impl Store {
     /// Returns no events when the link already exists.
     ///
     /// # Errors
-    /// `TmError::conflict` if the ticket has been cancelled; nothing is recorded.
+    /// `TmError::conflict` if the ticket has been cancelled; nothing is recorded. The refusal is
+    /// specific to this executor path: [`Store::attach_evidence`], a deliberate annotation with a
+    /// stated kind, stays available on a cancelled ticket.
     pub fn attach_executor_evidence_if_missing(
         &self,
         ticket: &TicketId,

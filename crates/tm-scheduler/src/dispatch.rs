@@ -548,6 +548,7 @@ async fn run_and_report(
             // An interval's first tick is immediate; `reset` puts it one period out.
             beat.reset();
             poll.reset();
+            let mut beating = true;
             loop {
                 tokio::select! {
                     biased;
@@ -558,17 +559,14 @@ async fn run_and_report(
                             break;
                         }
                     }
-                    _ = beat.tick() => {
+                    _ = beat.tick(), if beating => {
                         // Heartbeat the exact lease this run acquired, never one re-derived
                         // from a live view: if ours has ended, a lease now on this ticket
                         // belongs to another run.
                         if store.heartbeat(&lease_id, holder.clone()).is_err() {
                             // The lease is gone (expired, released or cancelled); nothing left
-                            // to keep alive.
-                            if ticket_cancelled(&store, &ticket) {
-                                let _ = cancelled_tx.send(());
-                            }
-                            break;
+                            // to keep alive. The run goes on, so keep watching for a cancel.
+                            beating = false;
                         }
                     }
                 }
@@ -1779,6 +1777,55 @@ mod tests {
         assert!(view.leases.is_empty());
         assert!(view.tickets[&t1].failures.is_empty());
         assert!(view.artifacts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_still_reaches_a_run_whose_heartbeat_has_failed() {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::epoch());
+        let (_dir, store) = open_store(clock);
+        let t1 = create_ready_ticket_with_success(&store, vec![]);
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exec = Arc::new(BlockingExecutor {
+            entered: Arc::clone(&entered),
+            dropped: Arc::clone(&dropped),
+        });
+        let mut registry = ExecutorRegistry::new(exec.clone());
+        registry.register(Role::CoderFast, exec);
+        let dispatcher = ExecutorDispatcher::new(
+            store.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(FixedContextPack),
+            registry,
+            None,
+        );
+        let ticket1 = store.view().expect("view").tickets[&t1].clone();
+        // A one-second TTL, so the first heartbeat happens within the test.
+        let (events, done) = dispatcher
+            .dispatch_with_completion(&t1, &ticket1, 1, ParticipantId::system())
+            .expect("dispatch t1");
+        let lease = events
+            .iter()
+            .find_map(|e| e.payload.as_ticket_leased().map(|p| p.lease.clone()))
+            .expect("ticket.leased");
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("blocking executor should enter execute");
+
+        // Ending the lease makes every later heartbeat fail while the executor keeps running.
+        store
+            .release(&lease, ParticipantId::system())
+            .expect("release");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let human = ParticipantId::new("human:alice").expect("participant");
+        store.cancel(&t1, None, human).expect("cancel");
+
+        tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .expect("the cancel should still stop the run")
+            .expect("completion signal");
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]
