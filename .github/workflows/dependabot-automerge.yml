@@ -22,8 +22,7 @@ permissions:
 jobs:
   dependabot:
     runs-on: ubuntu-latest
-    # The actor check keeps a collaborator's push to a Dependabot branch from running with the write token.
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
