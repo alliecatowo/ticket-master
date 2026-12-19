@@ -85,7 +85,8 @@ for the full guide: upgrading, uninstalling, and installing from a local tarball
 <details>
 <summary><b>Option B — build from source</b></summary>
 
-Requires Rust 1.85+ ([`mise`](https://mise.jdx.dev/) provides it: `mise install`):
+Requires Rust 1.98+ (CI and releases use the toolchain pinned in `rust-toolchain.toml`;
+[`mise`](https://mise.jdx.dev/) provides it: `mise install`):
 
 ```sh
 git clone https://github.com/alliecatowo/ticket-master.git && cd ticket-master
@@ -111,7 +112,7 @@ cargo install --git https://github.com/alliecatowo/ticket-master --locked tm-cli
 <details open>
 <summary><b>Prerequisites</b></summary>
 
-- Rust 1.85+ (managed via [`mise`](https://mise.jdx.dev/): `mise install`)
+- To build from source, Rust 1.98+ (managed via [`mise`](https://mise.jdx.dev/): `mise install`)
 - One configured provider — e.g. `ANTHROPIC_API_KEY`, or the DevPass trio
   (`DEVPASS_API_KEY` + `DEVPASS_BASE_URL` + `DEVPASS_MODEL`). See [`docs/providers.md`](docs/providers.md).
 
@@ -122,6 +123,9 @@ mise run build            # build just the `tm` binary
 ./target/debug/tm init    # create a project in the current directory
 ./target/debug/tm         # open the TUI on the chat
 ```
+
+The commands below assume `tm` is on your `PATH`, as it is after a Homebrew install. From a source
+checkout, run `./target/debug/tm` instead, or install it with `cargo install --locked --path crates/tm-cli`.
 
 | Want… | Run… |
 | --- | --- |
@@ -147,7 +151,7 @@ When stderr is a terminal, `tm` waits until the screen closes to print the first
 | `/help` | Keyboard shortcuts |
 | `/clear`, `/resume`, `/compact` | Fresh chat · continue a past one · summarize to free context |
 | `/model [name]` | Show or switch the model |
-| `/level fast|deep` | Choose the fast or deep chat role |
+| `/level fast\|deep` | Choose the fast or deep chat role |
 | `/connect`, `/provider`, `/config` | Set up providers, inspect routing, and view harness settings |
 | `/status` | Model, provider, directory, mode and ticket |
 | `/cost` | Tokens this session used, turn by turn |
