@@ -154,7 +154,7 @@ pub async fn serve(
         };
         if let Err(e) = open_in_browser(&url) {
             renderer.note(&format!(
-                "Couldn't open a browser ({e}); visit {} and paste the token from {}",
+                "Couldn't open a browser ({e}); visit {}#token=<token>, using the token in {}",
                 url.split('#').next().unwrap_or(&url),
                 token_path.display()
             ));

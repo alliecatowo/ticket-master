@@ -3,9 +3,8 @@ title = "Install"
 weight = 1
 +++
 
-`tm` is a single Rust binary (package `tm-cli`, binary name `tm`) plus an optional built web client. The
-current release is **v0.1.4**. It is **not** published to crates.io: install it with Homebrew, from a GitHub
-release, or from source with `cargo install --git`.
+`tm` is a single Rust binary (package `tm-cli`, binary name `tm`) plus an optional built web client.
+It is **not** published to crates.io: install it with Homebrew, from a GitHub release, or from source with `cargo install --git`.
 
 ## Requirements
 
@@ -37,7 +36,7 @@ client; `tm serve` needs `--web-dir` (or `TM_WEB_DIR`) pointing at a build of `c
 ## Release tarball
 
 ```sh
-curl -fLO https://github.com/alliecatowo/ticket-master/releases/download/v0.1.4/tm-aarch64-apple-darwin.tar.gz
+curl -fLO https://github.com/alliecatowo/ticket-master/releases/latest/download/tm-aarch64-apple-darwin.tar.gz
 tar -xzf tm-aarch64-apple-darwin.tar.gz
 ./tm-aarch64-apple-darwin/bin/tm --version
 ```

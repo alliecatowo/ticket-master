@@ -96,6 +96,16 @@ describe("actions each state allows (tickets_view.rs choices)", () => {
 describe("overviews", () => {
   const NOW = Date.parse("2026-01-01T01:00:00Z");
 
+  it.each([
+    [false, "Queued, but no worker is running. Run `tm sched run` to start one."],
+    [true, "queued · waiting for a worker"],
+  ])("words a queued ticket by whether the server runs workers (%s)", (workers, summary) => {
+    const store = new ProjectStore();
+    store.seed(stateSnapshot({ workers, tickets: [ticket({ state: "ready" })] }));
+    const snap = store.snapshot();
+    expect(overviewOf(snap.tickets.get("T-1")!, snap, NOW).summary).toBe(summary);
+  });
+
   it("summarizes an escalation with its attempts and last failure", () => {
     const store = new ProjectStore();
     store.seed(

@@ -156,6 +156,8 @@ export interface SummaryContext {
   openDependencies: TicketId[];
   /** Epoch millis, for retry countdowns. */
   now: number;
+  /** `false` only when the server runs no workers and no lease is live. */
+  workersAvailable?: boolean;
 }
 
 function latestActivity(act: TicketActivity): string | undefined {
@@ -168,9 +170,7 @@ function latestActivity(act: TicketActivity): string | undefined {
 }
 
 /**
- * The one-line summary for `ticket` and how it reads (`summary_for` in `overview.rs`). One
- * deliberate difference: the web client cannot tell whether `tm serve` was started with
- * `--no-workers`, so a queued ticket reads "queued · waiting for a worker" either way.
+ * The one-line summary for `ticket` and how it reads (`summary_for` in `overview.rs`).
  */
 export function summaryFor(ticket: Ticket, ctx: SummaryContext): { text: string; tone: SummaryTone } {
   const act = ctx.activity;
@@ -216,7 +216,11 @@ export function summaryFor(ticket: Ticket, ctx: SummaryContext): { text: string;
         const retry = wait > 0 ? `retrying in ${Math.ceil(wait / 1000)}s` : "retrying";
         return { text: `attempt ${ticket.attempts} failed: ${lastFailure ?? ""} · ${retry}`, tone: "failure" };
       }
-      return normal("queued · waiting for a worker");
+      return normal(
+        ctx.workersAvailable === false
+          ? "Queued, but no worker is running. Run `tm sched run` to start one."
+          : "queued · waiting for a worker",
+      );
     }
     case "blocked":
       return normal(ctx.openDependencies.length ? `blocked on ${ctx.openDependencies.join(", ")}` : "blocked");
@@ -285,7 +289,9 @@ export function overviewOf(ticket: Ticket, store: ProjectStoreSnapshot, now: num
   const awaitingApproval =
     activity.pendingApproval !== undefined && (ticket.state === "leased" || ticket.state === "running");
   const group = groupFor(ticket.state, awaitingApproval);
-  const { text, tone } = summaryFor(ticket, { activity, worker, openDependencies, now });
+  const workersAvailable =
+    store.workers !== false || [...store.leases.values()].some((lease) => lease.expiresAt > now);
+  const { text, tone } = summaryFor(ticket, { activity, worker, openDependencies, now, workersAvailable });
   const created = Date.parse(ticket.created);
   // The projection's `updated` is not bumped by every state change (a close or cancel leaves
   // it where it was), so the log's last event about the ticket is the better "last touched".

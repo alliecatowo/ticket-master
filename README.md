@@ -158,9 +158,19 @@ When stderr is a terminal, `tm` waits until the screen closes to print the first
 | `/context` | Token use by section, plus the attached ticket's prefetched context |
 | `/todos` | Toggle the task checklist |
 | `/tickets` | Background tickets and workers |
+| `/ticket <ticket>`, `/run <ticket>` | Show a ticket; activate a draft so a worker picks it up |
+| `/board`, `/milestones`, `/timeline`, `/deps` | Kanban, milestones, timeline and dependency-graph views |
 | `/attach <ticket>`, `/detach` | Tie this chat to a ticket (or untie it) |
 | `/decide <text>` | Record a project decision |
+| `/search <query>`, `/review [focus]` | Search the code; review uncommitted changes |
+| `/memory`, `/export [path]` | Edit `AGENTS.md`; save the conversation as markdown |
+| `/permissions [auto\|plan\|ask]` | Show or set the permission mode |
+| `/workflow [name]`, `/genesis <prompt>` | Start a workflow ticket; start a new project |
+| `/doctor`, `/stats`, `/events` | Health checks, usage rollups, recent events |
+| `/bench [task]`, `/replay <path>` | Run benchmarks; replay a cassette |
 | `/exit` | Quit |
+
+The plain chat (`tm --plain`) has only `/attach`, `/detach`, `/decide`, `/help` and `/exit`.
 
 </details>
 

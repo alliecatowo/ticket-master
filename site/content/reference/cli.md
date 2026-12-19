@@ -18,7 +18,7 @@ Global flags: `--json`, `--quiet`, `--no-color`, `--plain`, and `--project <root
 | `tm status` | "Since you left" report: what changed and what needs attention |
 | `tm stats` | Usage rollups by ticket, day, model or tool |
 | `tm doctor` | Invariants, hash-chain check, index health, permission probes |
-| `tm ticket` | Ticket lifecycle: list, show, new, dispatch, edit, activate, accept, reject, retry, close, cancel, reopen |
+| `tm ticket` | Ticket lifecycle: list, show, new, dispatch, edit, activate, accept, reject, retry, close, cancel, reopen, tree, fork, context |
 | `tm tickets` | Open the tickets view (or print tickets with `--json`) |
 | `tm dep`, `tm milestone`, `tm decision` | Dependency edges, milestones, durable decision records |
 | `tm sched`, `tm lease` | Scheduler loop and ticket/resource leases |
@@ -34,10 +34,11 @@ Global flags: `--json`, `--quiet`, `--no-color`, `--plain`, and `--project <root
 | `tm templates` | Project scaffolding templates |
 | `tm serve` | HTTP/SSE API, optionally serving the web client at `/app/` |
 | `tm mcp`, `tm acp` | Serve the project over MCP or Agent Client Protocol on stdio |
-| `tm events` | Tail, inspect, replay and verify the durable event log |
+| `tm events` | Tail and show events from the durable log (`tm doctor` verifies the chain) |
 | `tm browser`, `tm computer` | Drive a headless browser or the real desktop |
 | `tm project` | Show where project state lives; list global projects |
 | `tm wiki` | Generate wiki pages from live project state |
+| `tm trust` | Allow this repo's `hooks.toml`, `acp.toml` and `oversight.toml` to take effect |
 
 ## Slash commands (in the chat)
 
@@ -55,6 +56,16 @@ Global flags: `--json`, `--quiet`, `--no-color`, `--plain`, and `--project <root
 | `/context` | Token use by section |
 | `/todos` | Toggle the task checklist |
 | `/tickets` | Background tickets and workers |
-| `/attach <ticket>`, `/detach` | Tie this chat to a ticket, or untie it |
+| `/ticket <ticket>`, `/run <ticket>` | Show a ticket; activate a draft so a worker picks it up |
+| `/board`, `/milestones`, `/timeline`, `/deps` | Kanban, milestones, timeline and dependency-graph views |
+| `/attach <ticket>`, `/detach` | Tie this chat to a ticket (or untie it) |
 | `/decide <text>` | Record a project decision |
+| `/search <query>`, `/review [focus]` | Search the code; review uncommitted changes |
+| `/memory`, `/export [path]` | Edit `AGENTS.md`; save the conversation as markdown |
+| `/permissions [auto\|plan\|ask]` | Show or set the permission mode |
+| `/workflow [name]`, `/genesis <prompt>` | Start a workflow ticket; start a new project |
+| `/doctor`, `/stats`, `/events` | Health checks, usage rollups, recent events |
+| `/bench [task]`, `/replay <path>` | Run benchmarks; replay a cassette |
 | `/exit` | Quit |
+
+The plain chat (`tm --plain`) has only `/attach`, `/detach`, `/decide`, `/help` and `/exit`.

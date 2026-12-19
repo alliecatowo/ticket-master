@@ -18,8 +18,9 @@ materialized view. Meant to be the one place any surface (web app, VS Code exten
   `tm-events`'s payload catalogue, not generated. When `GET /schema` grows to cover one of
   these, the hand-written type should move out in favor of the generated one — keeping both
   would be exactly the drift this package exists to prevent.
-- `src/client.ts` — `TicketmasterClient`: one method per route in
-  `tm-server/src/routes.rs::router`, plus `subscribe(fromSeq)`.
+- `src/client.ts` — `TicketmasterClient`: methods for the
+  routes in `tm-server/src/routes.rs::router` (not `/tickets/{id}/events`, `/wiki` or
+  `/agent-tokens`), plus `subscribe(fromSeq)`.
 - `src/sse.ts` — the SSE frame parser and the reconnect-with-`Last-Event-ID` loop
   `subscribe` is built on. Reconnects by sending both `Last-Event-ID` and the `from=<seq>` query
   parameter the server actually implements (`tm-server/src/sse.rs` only reads `from` today), and

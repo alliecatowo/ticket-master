@@ -21,6 +21,9 @@ const mocks = vi.hoisted(() => ({
   showTextDocument: vi.fn(),
 }));
 
+const execFile = vi.hoisted(() => vi.fn());
+vi.mock("node:child_process", () => ({ execFile }));
+
 vi.mock("vscode", () => ({
   commands: {
     registerCommand: mocks.registerCommand,
@@ -170,6 +173,24 @@ describe("registerCommands", () => {
       },
     });
     expect(command).not.toHaveProperty("trigger");
+  });
+
+  it("runOnSelection dispatches the selection as one argv entry, without a shell", async () => {
+    const vscode = await import("vscode");
+    const selection = "fix $(rm -rf ~) `id`";
+    Object.assign(vscode.window, {
+      activeTextEditor: { selection: {}, document: { getText: () => selection } },
+    });
+    execFile.mockImplementation((...args: unknown[]) => {
+      (args[3] as (e: null, out: string, err: string) => void)(null, "Dispatched ticket T-2\n", "");
+    });
+    registerCommands({ subscriptions: [] } as never, makeDeps(makeClient()));
+
+    await callbackFor("ticketmaster.runOnSelection")();
+
+    expect(execFile.mock.calls[0]?.slice(0, 2)).toEqual(["tm", ["ticket", "dispatch", "--", selection]]);
+    expect(mocks.showInformationMessage).toHaveBeenCalledWith("Dispatched ticket T-2");
+    Object.assign(vscode.window, { activeTextEditor: undefined });
   });
 
   it("catches auth errors on refresh and offers Set Server Token recovery", async () => {

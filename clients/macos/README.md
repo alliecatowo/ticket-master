@@ -120,9 +120,9 @@ there (⌘R).
 To connect it to a real server: start `tm-server` (e.g. via `tm serve` from
 `crates/tm-cli`, once that binary exists and is wired to a project — see that
 crate's own docs) bound to a loopback address, note the printed URL (default: an
-ephemeral port on `127.0.0.1`, no bearer token required per
-`crates/tm-server/src/auth.rs`), then in the app enter that URL in the toolbar's
-server field and press **Connect**. The ticket list, milestones, and participants
+ephemeral port on `127.0.0.1`), then in the app enter that URL in the toolbar's server
+field and the contents of the project's `.tm/serve.token` in the token field (every
+request needs it), and press **Connect**. The ticket list, milestones, and participants
 populate from `GET /state`'s constituent endpoints; selecting a `Draft` ticket and
 pressing **Activate** in the inspector exercises the one wired mutation.
 
