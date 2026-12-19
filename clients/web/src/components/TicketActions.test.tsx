@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TicketActions } from "./TicketActions";
+import { ActionRequestError, HttpError } from "../api/client";
 import type { TicketOverview } from "../views/ticketsModel";
 
 const act = vi.fn();
@@ -134,5 +135,29 @@ describe("TicketActions keyboard behavior", () => {
     await waitFor(() =>
       expect(act).toHaveBeenCalledWith("T-1", { type: "retry", guidance: "use helper" }),
     );
+  });
+});
+
+describe("TicketActions conflict handling", () => {
+  beforeEach(() => {
+    act.mockReset();
+    notify.mockReset();
+  });
+
+  it("explains the conflict when the follow-up refresh also fails", async () => {
+    act.mockRejectedValue(new ActionRequestError(new HttpError(409, "conflict")));
+    const onRefreshReview = vi.fn().mockRejectedValue(new Error("Failed to fetch"));
+    render(
+      <TicketActions
+        overview={overview("submitted")}
+        reviewReady
+        expectedSubmissionSeq={1}
+        onRefreshReview={onRefreshReview}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("action-accept"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load the latest review.");
+    expect(onRefreshReview).toHaveBeenCalled();
   });
 });

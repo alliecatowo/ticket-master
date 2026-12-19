@@ -32,7 +32,9 @@ export function ConnectionBanner() {
   return (
     <div className="banner" role="alert" data-testid="connection-banner">
       <strong>{loaded ? "Lost the connection to tm serve." : "Can't reach tm serve."}</strong>{" "}
-      {error} {seconds > 0 ? `Retrying in ${seconds}s.` : "Retrying…"}
+      {error}{" "}
+      {/* Hidden from the alert so the per-second countdown is not re-announced. */}
+      <span aria-hidden="true">{seconds > 0 ? `Retrying in ${seconds}s.` : "Retrying…"}</span>
       {loaded && " What you see may be out of date."}{" "}
       <button type="button" className="banner__retry" onClick={retryNow}>
         Retry now
