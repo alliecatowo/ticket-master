@@ -23,7 +23,9 @@ use parking_lot::{Mutex, MutexGuard};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use tm_types::{Clock, Id, ParticipantId, SessionId, SystemClock, Timestamp, TmError};
 
-use crate::event::{canonical_body, chain_hash, Event, EventDraft, GENESIS_PREV_HASH};
+use crate::event::{
+    canonical_body, canonical_body_from_json, chain_hash, Event, EventDraft, GENESIS_PREV_HASH,
+};
 use crate::kind::EventKind;
 use crate::payload::Payload;
 use crate::schema;
@@ -186,6 +188,32 @@ fn decode_event(raw: RawEventRow) -> tm_types::Result<Event> {
         payload,
         hash: raw.hash,
     })
+}
+
+/// Verify one stored row against the hash before it, returning its hash, or why it breaks.
+fn check_row(row: &Row<'_>, prev_hash: &str) -> Result<String, String> {
+    let raw = row_to_raw(row).map_err(|e| format!("unreadable event row: {e}"))?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&raw.payload).map_err(|e| format!("corrupt payload json: {e}"))?;
+    let event = decode_event(raw).map_err(|e| e.to_string())?;
+    let body = canonical_body_from_json(
+        event.ts,
+        event.kind,
+        &event.subject,
+        &event.actor,
+        event.session.as_ref(),
+        event.causation,
+        event.correlation.as_deref(),
+        payload,
+    )
+    .map_err(|e| e.to_string())?;
+    if chain_hash(prev_hash, &body) != event.hash {
+        return Err(format!(
+            "event at seq {} does not chain onto prev_hash {:?}",
+            event.seq, prev_hash
+        ));
+    }
+    Ok(event.hash)
 }
 
 impl EventLog {
@@ -419,35 +447,42 @@ impl EventLog {
         Ok(head as u64)
     }
 
-    /// Walk the entire log from `seq = 1`, recomputing each event's hash from
-    /// [`GENESIS_PREV_HASH`] forward and comparing it to the stored `hash`, per `SPEC.md` §3.1.
+    /// Walk the entire log in `seq` order, recomputing each event's hash from
+    /// [`GENESIS_PREV_HASH`] forward over its stored payload JSON and comparing it to the stored
+    /// `hash`, per `SPEC.md` §3.1. A row that cannot be read or decoded breaks the chain at its
+    /// `seq` and is reported in the [`ChainReport`]; `Err` is left for failures to read the
+    /// database at all.
     pub fn verify_chain(&self) -> tm_types::Result<ChainReport> {
-        const BATCH: usize = 1024;
+        let conn = schema::open_read_connection(&self.path)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, ts, kind, subject, actor, session, causation, correlation, payload, hash
+                 FROM events WHERE seq >= 1 ORDER BY seq ASC",
+            )
+            .map_err(|e| TmError::storage(e.to_string()))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| TmError::storage(e.to_string()))?;
         let mut prev_hash = GENESIS_PREV_HASH.to_string();
-        let mut seq = 1u64;
         let mut events_checked = 0u64;
 
-        loop {
-            let batch = self.read_from(seq, BATCH)?;
-            if batch.is_empty() {
-                break;
-            }
-            for event in &batch {
-                events_checked += 1;
-                if !event.verifies_against(&prev_hash)? {
+        while let Some(row) = rows.next().map_err(|e| TmError::storage(e.to_string()))? {
+            // `seq` is the rowid, so it is always an integer even when other columns are damaged.
+            let seq = row
+                .get::<_, i64>(0)
+                .map_err(|e| TmError::storage(e.to_string()))? as u64;
+            events_checked += 1;
+            match check_row(row, &prev_hash) {
+                Ok(hash) => prev_hash = hash,
+                Err(detail) => {
                     return Ok(ChainReport {
                         events_checked,
                         valid: false,
-                        first_broken_seq: Some(event.seq),
-                        detail: Some(format!(
-                            "event at seq {} does not chain onto prev_hash {:?}",
-                            event.seq, prev_hash
-                        )),
+                        first_broken_seq: Some(seq),
+                        detail: Some(detail),
                     });
                 }
-                prev_hash = event.hash.clone();
             }
-            seq += batch.len() as u64;
         }
 
         Ok(ChainReport {
@@ -692,5 +727,30 @@ mod tests {
         let path = dir.path().join("project.db");
         let log = EventLog::open_with_clock(&path, Arc::new(FixedClock::epoch())).unwrap();
         assert_eq!(log.path(), path.as_path());
+    }
+
+    #[test]
+    fn verify_chain_reports_corrupt_rows_instead_of_failing() {
+        for damage in [
+            "payload = '{bad'",
+            "payload = x'ff00'",
+            "kind = 'no.such.kind'",
+            "ts = 'yesterday'",
+            "actor = ''",
+            "payload = json_set(payload, '$.injected', 'x')",
+        ] {
+            let (_dir, log) = open_log();
+            log.append(project_created_draft()).unwrap();
+            log.append(ticket_created_draft("T-1")).unwrap();
+            let conn = schema::open_write_connection(log.path(), &FixedClock::epoch()).unwrap();
+            conn.execute_batch(&format!(
+                "DROP TRIGGER events_no_update; UPDATE events SET {damage} WHERE seq = 2;"
+            ))
+            .unwrap();
+
+            let report = log.verify_chain().expect(damage);
+            assert!(!report.is_valid(), "{damage}");
+            assert_eq!(report.first_broken_seq, Some(2), "{damage}");
+        }
     }
 }

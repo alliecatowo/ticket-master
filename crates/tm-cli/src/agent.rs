@@ -1743,7 +1743,11 @@ pub(crate) fn build_fabric_for_project_replay(
     clock: Arc<dyn Clock>,
     spec: ReplaySpec,
 ) -> tm_types::Result<(Arc<Fabric>, Arc<tm_provider::MockProvider>)> {
-    let mut table = crate::ops::load_role_table(Some(project))?;
+    // No real provider is reachable here, so a broken `providers.toml` must not block the replay.
+    let mut table = crate::ops::load_role_table(Some(project)).unwrap_or_else(|error| {
+        tracing::warn!(%error, "replaying with the default role table");
+        tm_provider::RoleTable::default_table()
+    });
     table.prefer(spec.role, REPLAY_PROVIDER_ID, "cassette");
     let fabric = Fabric::new(table, clock.clone());
     let provider = Arc::new(tm_provider::MockProvider::new(

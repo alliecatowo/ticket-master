@@ -115,6 +115,17 @@ fn diff_turn(
     b: &ConversationTurn,
     out: &mut Vec<SessionDifference>,
 ) {
+    if a.user_message != b.user_message {
+        out.push(SessionDifference {
+            turn_index,
+            step_index: None,
+            detail: format!(
+                "user message differs: {} vs {}",
+                describe_text(Some(&a.user_message)),
+                describe_text(Some(&b.user_message))
+            ),
+        });
+    }
     if a.steps.len() != b.steps.len() {
         out.push(SessionDifference {
             turn_index,
@@ -225,7 +236,13 @@ fn diff_tool_call(
 /// and no `{:?}` dump of its payload.
 fn describe_resolution(resolution: &ToolCallResolution) -> String {
     match resolution {
-        ToolCallResolution::Completed { .. } => "completed".to_string(),
+        ToolCallResolution::Completed { result, .. } => {
+            let text = result.to_string();
+            match text.char_indices().nth(80) {
+                Some((end, _)) => format!("completed ({}...)", &text[..end]),
+                None => format!("completed ({text})"),
+            }
+        }
         ToolCallResolution::Denied { reason } => format!("denied ({reason})"),
         ToolCallResolution::Errored { detail } => format!("errored ({detail})"),
     }

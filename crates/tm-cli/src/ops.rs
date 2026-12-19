@@ -3575,6 +3575,7 @@ pub fn events_verify(project: &Project, renderer: &Renderer) -> tm_types::Result
             "valid": report.is_valid(),
             "events_checked": report.events_checked,
             "first_broken_seq": report.first_broken_seq,
+            "detail": report.detail,
         });
         renderer.emit(&json, "")?;
     } else {

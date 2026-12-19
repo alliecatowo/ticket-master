@@ -306,8 +306,8 @@ impl Provider for MockProvider {
             // any mismatch as a Divergence rather than failing the call.
             if let Some(root) = self.replay_root.lock().clone() {
                 if let Some((seq, expected_hash)) = self.replay_expected.lock().pop_front() {
-                    let actual_hash = hash_normalized_request(&req, &root);
-                    if actual_hash != expected_hash {
+                    if !crate::cassette::matches_recorded(&req, &root, expected_hash) {
+                        let actual_hash = hash_normalized_request(&req, &root);
                         self.divergences.lock().push(Divergence {
                             seq,
                             expected_hash,
