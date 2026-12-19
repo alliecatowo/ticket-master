@@ -543,10 +543,11 @@ async fn run_and_report(
         let ticket = ticket.clone();
         let interval = heartbeat_interval(ttl_seconds);
         tokio::spawn(async move {
-            let start = tokio::time::Instant::now();
-            let mut beat = tokio::time::interval_at(start + interval, interval);
-            let mut poll =
-                tokio::time::interval_at(start + CANCEL_POLL_INTERVAL, CANCEL_POLL_INTERVAL);
+            let mut beat = tokio::time::interval(interval);
+            let mut poll = tokio::time::interval(CANCEL_POLL_INTERVAL);
+            // An interval's first tick is immediate; `reset` puts it one period out.
+            beat.reset();
+            poll.reset();
             loop {
                 tokio::select! {
                     biased;
