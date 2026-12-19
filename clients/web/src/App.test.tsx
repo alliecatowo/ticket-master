@@ -22,6 +22,20 @@ function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
+/**
+ * Holds `GET /tickets/:id/review` open. `resolve` exists from the start, so it never depends on
+ * whether the app has sent the request yet; `requested` waits until it has.
+ */
+function deferReview() {
+  let resolve!: (body: unknown, status?: number) => void;
+  const answer = new Promise<{ body: unknown; status?: number }>((done) => {
+    resolve = (body, status) => done({ body, status });
+  });
+  const request = vi.fn(() => answer.then(({ body, status }) => json(body, status)));
+  reviewResponse = request;
+  return { resolve, requested: () => waitFor(() => expect(request).toHaveBeenCalled()) };
+}
+
 function makeEvidence(overrides: Partial<Evidence> = {}): Evidence {
   return {
     ticket: "T-2",
@@ -267,11 +281,7 @@ describe("App", () => {
   });
 
   it("gates Accept and Reject on a submitted ticket until GET /tickets/:id/review loads", async () => {
-    let resolveReview!: (res: Response) => void;
-    reviewResponse = () =>
-      new Promise<Response>((resolve) => {
-        resolveReview = resolve;
-      });
+    const pending = deferReview();
     renderAt("/review");
     const card = await screen.findByTestId("review-T-2");
     expect(within(card).getByTestId("action-accept")).toBeDisabled();
@@ -279,16 +289,14 @@ describe("App", () => {
     fireEvent.click(within(card).getByTestId("action-accept"));
     expect(posts).toHaveLength(0);
 
-    resolveReview(json(reviews.get("T-2")));
+    await pending.requested();
+    pending.resolve(reviews.get("T-2"));
     await waitFor(() => expect(within(card).getByTestId("action-accept")).toBeEnabled());
     expect(within(card).getByTestId("action-reject")).toBeEnabled();
   });
 
   it("accepts a review shortcut on the first commit that enables its button", async () => {
-    let resolveReview!: (res: Response) => void;
-    reviewResponse = () => new Promise<Response>((resolve) => {
-      resolveReview = resolve;
-    });
+    const pending = deferReview();
     let sent = false;
     function pressOnEnable() {
       const button = screen.queryByTestId("action-reject");
@@ -308,18 +316,14 @@ describe("App", () => {
       </MemoryRouter>,
     );
     expect(await screen.findByTestId("action-reject")).toBeDisabled();
-    await waitFor(() => expect(resolveReview).toBeDefined());
-    await act(async () => resolveReview(json(reviews.get("T-2"))));
+    await pending.requested();
+    await act(async () => pending.resolve(reviews.get("T-2")));
     expect(screen.getByLabelText("What should the next attempt fix?")).toBeInTheDocument();
     expect(posts).toHaveLength(0);
   });
 
   it("blocks 1/2 keyboard hotkeys on TicketView while /review is loading and enables them once /review resolves", async () => {
-    let resolveReview!: (res: Response) => void;
-    reviewResponse = () =>
-      new Promise<Response>((resolve) => {
-        resolveReview = resolve;
-      });
+    const pending = deferReview();
 
     renderAt("/ticket/T-2");
     const acceptBtn = await screen.findByTestId("action-accept");
@@ -328,6 +332,8 @@ describe("App", () => {
     expect(rejectBtn).toBeDisabled();
     expect(acceptBtn).toHaveAttribute("title", "Loading submission review…");
 
+    await pending.requested();
+
     // Hotkeys 1 (Accept) and 2 (Reject) must be ignored while /review is loading.
     fireEvent.keyDown(window, { key: "1" });
     fireEvent.keyDown(window, { key: "2" });
@@ -335,7 +341,7 @@ describe("App", () => {
     expect(screen.queryByLabelText("What should the next attempt fix?")).toBeNull();
 
     // Once /review resolves, 1 and 2 work and send expected_submission_seq.
-    resolveReview(json(reviews.get("T-2")));
+    pending.resolve(reviews.get("T-2"));
     await waitFor(() => expect(acceptBtn).toBeEnabled());
     expect(rejectBtn).toBeEnabled();
 
@@ -530,19 +536,17 @@ describe("App", () => {
     const banner = await within(card).findByTestId("review-stale-banner");
 
     // Defer the failing refresh so we can also assert Escape cannot close the form while refreshing.
-    let resolveFailedRefresh!: (res: Response) => void;
-    reviewResponse = () =>
-      new Promise<Response>((resolve) => {
-        resolveFailedRefresh = resolve;
-      });
+    const failedRefresh = deferReview();
 
     fireEvent.click(within(banner).getByRole("button", { name: "Load latest submission" }));
     await waitFor(() => expect(within(banner).getByRole("button", { name: "Loading…" })).toBeDisabled());
     fireEvent.keyDown(draftField, { key: "Escape" });
     expect(within(card).getByLabelText("What should the next attempt fix?")).toHaveValue("keep my draft for A");
 
+    await failedRefresh.requested();
+
     // Now fail GET /tickets/T-2/review with HTTP 500.
-    resolveFailedRefresh(json({ error: "internal", message: "backend unavailable" }, 500));
+    failedRefresh.resolve({ error: "internal", message: "backend unavailable" }, 500);
 
     const errAlert = await within(card).findByTestId("review-error");
     expect(errAlert).toHaveAttribute("role", "alert");
