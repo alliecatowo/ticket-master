@@ -1102,8 +1102,14 @@ impl Store {
     /// `LeaseExpired`/`Released` are normally driven by [`Store::expire_leases`]/
     /// [`Store::release`] instead of called directly).
     ///
+    /// [`Trigger::Cancel`] is handed to [`Store::cancel`] with no reason, so it carries that
+    /// method's authority check: this entry point is not a way around it, including for the
+    /// system actor.
+    ///
     /// # Errors
-    /// `TmError::InvalidTransition` if [`crate::machine::transition`] rejects `(current, trigger)`.
+    /// `TmError::InvalidTransition` if [`crate::machine::transition`] rejects `(current, trigger)`;
+    /// `TmError::AuthorityDenied` for a `Cancel` by a non-human actor on a ticket without
+    /// `tickets.cancel`.
     pub fn transition(
         &self,
         ticket: &TicketId,
@@ -2418,6 +2424,9 @@ impl Store {
 
     /// Attach additional executor evidence while preserving any existing link for the ticket
     /// and artifact. The existence check and append share the same transaction.
+    ///
+    /// Returns no events, and records nothing, when the link already exists or the ticket has
+    /// been cancelled: a worker finishing late is expected, not an error.
     pub fn attach_executor_evidence_if_missing(
         &self,
         ticket: &TicketId,
@@ -7853,6 +7862,27 @@ mod tests {
         assert!(store.view().expect("view").leases.is_empty());
         assert!(store.is_cancelled(&first).expect("is_cancelled"));
         assert!(!store.is_cancelled(&second).expect("is_cancelled"));
+        let report = store
+            .store_artifact(
+                ArtifactKind::Report,
+                "text/plain".into(),
+                b"late".to_vec(),
+                serde_json::json!({}),
+                Some(first.clone()),
+                worker.clone(),
+            )
+            .expect("store_artifact");
+        let late = report[0]
+            .payload
+            .as_artifact_created()
+            .expect("artifact.created")
+            .artifact
+            .clone();
+        assert!(store
+            .attach_executor_evidence_if_missing(&first, &late, "late".into(), worker.clone())
+            .expect("late evidence is ignored")
+            .is_empty());
+        assert!(store.view().expect("view").evidence.is_empty());
         assert!(matches!(
             store.heartbeat(&lease, worker.clone()),
             Err(TmError::NotFound { .. })
