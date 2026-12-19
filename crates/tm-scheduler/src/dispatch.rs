@@ -469,6 +469,19 @@ fn heartbeat_interval(ttl_seconds: u32) -> Duration {
     Duration::from_secs(u64::from(ttl_seconds / 3).max(1))
 }
 
+/// How often a running worker checks whether its ticket was cancelled, possibly by another
+/// process. Much shorter than the heartbeat so `tm ticket cancel` stops the work promptly.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// An unreadable store counts as not cancelled: the writes that follow still go through the
+/// state machine, which refuses to move a cancelled ticket.
+fn ticket_cancelled(store: &Store, ticket: &TicketId) -> bool {
+    store.is_cancelled(ticket).unwrap_or_else(|error| {
+        tracing::warn!(%ticket, error = %error, "could not check whether the ticket was cancelled");
+        false
+    })
+}
+
 /// The background task body: compile the pack, run the executor while a heartbeat task keeps
 /// the lease alive, then report the outcome (or release the lease cleanly if cancelled by
 /// cooperative shutdown).
@@ -522,24 +535,39 @@ async fn run_and_report(
     }
 
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (cancelled_tx, mut cancelled_rx) = tokio::sync::oneshot::channel::<()>();
     let heartbeat_task = AbortOnDrop::new({
         let store = store.clone();
         let holder = holder.clone();
         let lease_id = lease_id.clone();
+        let ticket = ticket.clone();
         let interval = heartbeat_interval(ttl_seconds);
         tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            let mut beat = tokio::time::interval_at(start + interval, interval);
+            let mut poll =
+                tokio::time::interval_at(start + CANCEL_POLL_INTERVAL, CANCEL_POLL_INTERVAL);
             loop {
                 tokio::select! {
                     biased;
                     _ = &mut stop_rx => break,
-                    _ = tokio::time::sleep(interval) => {
+                    _ = poll.tick() => {
+                        if ticket_cancelled(&store, &ticket) {
+                            let _ = cancelled_tx.send(());
+                            break;
+                        }
+                    }
+                    _ = beat.tick() => {
                         // Heartbeat the exact lease this run acquired, never re-derived from a
                         // live view: `Store::acquire_lease` keeps prior leases for the same
                         // ticket around for epoch computation, so "find a lease for this
                         // ticket" can find a stale, already-expired one on attempt 2+.
                         if store.heartbeat(&lease_id, holder.clone()).is_err() {
-                            // The lease is gone (expired or released); nothing left to keep
-                            // alive.
+                            // The lease is gone (expired, released or cancelled); nothing left
+                            // to keep alive.
+                            if ticket_cancelled(&store, &ticket) {
+                                let _ = cancelled_tx.send(());
+                            }
                             break;
                         }
                     }
@@ -565,10 +593,18 @@ async fn run_and_report(
         tokio::select! {
             biased;
             _ = wait_for_shutdown(&mut shutdown_rx) => None,
+            // A closed channel only means the heartbeat task ended; only a sent value cancels.
+            Ok(()) = &mut cancelled_rx => None,
             res = &mut exec_fut => Some(res),
         }
     };
     heartbeat_task.stop_and_join(stop_tx).await;
+
+    // Cancelling already released the lease, and whatever the worker returned is discarded.
+    if ticket_cancelled(&store, &ticket) {
+        tracing::info!(%ticket, "ticket was cancelled; discarding the worker's run");
+        return;
+    }
 
     let Some(result) = result else {
         release_lease_on_shutdown(&store, &ticket, &lease_id, holder);
@@ -1034,6 +1070,10 @@ async fn run_automatic_verification(
                 transcript.push_str(&format!("$ {rendered}\ncould not run this check: {e}\n"));
             }
         }
+    }
+
+    if ticket_cancelled(store, ticket) {
+        return VerificationOutcome::Completed;
     }
 
     let artifact_id = match store.store_artifact(
@@ -1693,6 +1733,52 @@ mod tests {
             view.leases
         );
         assert_eq!(view.tickets[&t2].state, TicketState::Ready);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_ticket_stops_its_running_executor() {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::epoch());
+        let (dir, store) = open_store(clock);
+        let t1 = create_ready_ticket_with_success(&store, vec![]);
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exec = Arc::new(BlockingExecutor {
+            entered: Arc::clone(&entered),
+            dropped: Arc::clone(&dropped),
+        });
+        let mut registry = ExecutorRegistry::new(exec.clone());
+        registry.register(Role::CoderFast, exec);
+        let dispatcher = ExecutorDispatcher::new(
+            store.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(FixedContextPack),
+            registry,
+            None,
+        );
+        let ticket1 = store.view().expect("view").tickets[&t1].clone();
+        let (_events, done) = dispatcher
+            .dispatch_with_completion(&t1, &ticket1, 3600, ParticipantId::system())
+            .expect("dispatch t1");
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("blocking executor should enter execute");
+
+        // A second handle on the same project, as `tm ticket cancel` in another process has.
+        let other = Store::open(dir.path()).expect("open second handle");
+        let human = ParticipantId::new("human:alice").expect("participant");
+        other.cancel(&t1, None, human).expect("cancel");
+
+        tokio::time::timeout(Duration::from_secs(10), done)
+            .await
+            .expect("the run should end well before the lease's first heartbeat")
+            .expect("completion signal");
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        let view = store.view().expect("view");
+        assert_eq!(view.tickets[&t1].state, TicketState::Cancelled);
+        assert!(view.leases.is_empty());
+        assert!(view.tickets[&t1].failures.is_empty());
+        assert!(view.artifacts.is_empty());
     }
 
     #[tokio::test]
