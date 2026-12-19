@@ -2,7 +2,8 @@
 go = "latest"
 node = "latest"
 pnpm = "latest"
-rust = "latest"
+# Keep in step with rust-toolchain.toml and Cargo.toml's rust-version.
+rust = "1.98.1"
 rust-analyzer = "latest"
 uv = "latest"
 # The binaries the LSP/zvec-grep Claude Code plugins need on $PATH (CLAUDE.md's "Code
@@ -49,6 +50,10 @@ run = "cargo build --release -p tm-cli -j 2"
 [tasks.test]
 description = "Run the whole workspace test suite"
 run = "cargo test --workspace -j 2"
+
+[tasks."test:starter-proof"]
+description = "The isolated starter-template proof CI runs: templates build offline from only the workspace lockfile's crates"
+run = "scripts/starter-proof.sh"
 
 [tasks."test:crate"]
 description = "Run one crate's tests: mise run test:crate -- tm-core"

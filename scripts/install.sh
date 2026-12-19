@@ -1,13 +1,14 @@
 #!/bin/sh
 # scripts/install.sh -- install `tm` from a GitHub release, or from a local release tarball.
 #
-# Downloading a release asset goes through the `gh` CLI (`gh release download`), which needs a
-# login even for public repos. Run `gh auth login` first if `gh auth status` fails below. Release
-# assets are public, so you can also `curl` a tarball yourself and pass its path instead.
+# The release assets are public, so downloading them uses plain `curl`: no `gh` CLI and no GitHub
+# login needed. Every install verifies the tarball's .sha256. Verifying the build provenance
+# attestation additionally needs an authenticated `gh`; see TM_REQUIRE_ATTESTATION below. The .sha256
+# comes from the same release as the tarball, so on its own it detects corruption, not tampering.
 #
 # Usage:
 #   scripts/install.sh                    Download the release asset matching this OS/arch from
-#                                          the latest GitHub release via `gh release download`.
+#                                          the latest GitHub release with `curl`.
 #   scripts/install.sh <path/to/tarball>  Install from an already-downloaded (or locally built,
 #                                          e.g. by `mise run release`) tarball instead. A
 #                                          sibling <tarball>.sha256 is required and verified;
@@ -16,6 +17,9 @@
 # Env vars:
 #   PREFIX   Install prefix (default: $HOME/.local). Installs $PREFIX/bin/tm and
 #            $PREFIX/share/tm/web.
+#   TM_REQUIRE_ATTESTATION=1
+#            Refuse to install a downloaded release unless its build provenance attestation
+#            verifies (needs an authenticated `gh`). Without it, a failed check only warns.
 #   TM_INSTALL_ALLOW_UNVERIFIED=1
 #            Install a tarball that has no .sha256 next to it (you vouch for its provenance).
 #
@@ -59,7 +63,9 @@ Usage:
   scripts/install.sh <path/to/tarball>  Install from a local release tarball.
 
 Env:
-  PREFIX   install prefix (default: $HOME/.local)
+  PREFIX                          install prefix (default: $HOME/.local)
+  TM_REQUIRE_ATTESTATION=1        refuse a download whose build provenance cannot be verified
+  TM_INSTALL_ALLOW_UNVERIFIED=1   install a local tarball that has no .sha256
 EOF
 }
 
@@ -167,39 +173,53 @@ install_from_tarball() {
 }
 
 # Verifies the tarball's build provenance attestation (Sigstore, produced by release.yml) with gh.
-# Releases up to v0.1.2 were not attested, so a failure is only a warning unless
-# TM_REQUIRE_ATTESTATION=1 is set (which makes it fatal).
+# Releases up to v0.1.2 were not attested, and gh may be absent or signed out, so a failure is only
+# a warning unless TM_REQUIRE_ATTESTATION=1 is set (which makes it fatal).
 verify_attestation() {
-  if gh attestation verify "$1" --repo "$repo" >/dev/null 2>&1; then
+  if command -v gh >/dev/null 2>&1 && gh attestation verify "$1" --repo "$repo" >/dev/null 2>&1; then
     log "build provenance attestation OK"
   elif [ "${TM_REQUIRE_ATTESTATION:-}" = "1" ]; then
-    die "no valid build provenance attestation for $1 (TM_REQUIRE_ATTESTATION=1)"
+    die "could not verify a build provenance attestation for $1 (TM_REQUIRE_ATTESTATION=1 needs an authenticated gh and an attested release)"
   else
-    log "warning: could not verify a build provenance attestation for $1 (older releases have none); set TM_REQUIRE_ATTESTATION=1 to make this fatal"
+    log "warning: could not verify a build provenance attestation for $1 (needs an authenticated gh; releases up to v0.1.2 have none). The checksum only detects corruption, not tampering. Set TM_REQUIRE_ATTESTATION=1 to make this fatal"
   fi
 }
 
+# Sets $tag to the latest release's tag by following the /releases/latest redirect. Resolved once,
+# so the tarball and its checksum can't come from two different releases.
+resolve_latest_tag() {
+  latest="$(curl -fsSL --proto '=https' --retry 3 -o /dev/null -w '%{url_effective}' \
+    "https://github.com/${repo}/releases/latest")" || die "could not reach the ${repo} releases page"
+  case "$latest" in
+    */releases/tag/*) tag="${latest##*/}" ;;
+    *) die "no published release found in ${repo} (see docs/install.md for a source install)" ;;
+  esac
+}
+
+# Fetches one asset of release $tag into a directory, without credentials.
+fetch_asset() {
+  curl -fsSL --proto '=https' --retry 3 -o "$2/$1" \
+    "https://github.com/${repo}/releases/download/${tag}/$1"
+}
+
 download_latest() {
-  need_cmd gh
+  need_cmd curl
   need_cmd tar
-  if ! gh auth status >/dev/null 2>&1; then
-    die "gh is not authenticated; run 'gh auth login' first, or download the tarball yourself and pass its path"
-  fi
 
   triple="$(detect_triple)"
+  asset="tm-${triple}.tar.gz"
   new_tmp_dir
   work="$new_dir"
 
-  log "Looking for the latest ${repo} release asset for ${triple}..."
-  if ! gh release download --repo "$repo" --pattern "tm-${triple}.tar.gz*" --dir "$work"; then
-    die "no release asset found for ${triple} in ${repo} (no release published yet? see docs/install.md for a source install)"
-  fi
+  resolve_latest_tag
+  log "Downloading ${asset} from ${repo} ${tag}..."
+  fetch_asset "$asset" "$work" ||
+    die "could not download ${asset} from ${repo} (no asset for ${triple}, or a network error; see docs/install.md for a source install)"
+  fetch_asset "${asset}.sha256" "$work" ||
+    die "could not download ${asset}.sha256; refusing to install an unverified tarball"
 
-  tarball="$(find "$work" -maxdepth 1 -name "tm-${triple}.tar.gz" | head -n1)"
-  [ -n "$tarball" ] || die "download succeeded but no tm-${triple}.tar.gz found in $work"
-
-  verify_attestation "$tarball"
-  install_from_tarball "$tarball"
+  verify_attestation "$work/$asset"
+  install_from_tarball "$work/$asset"
 }
 
 check_path() {

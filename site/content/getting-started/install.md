@@ -12,7 +12,7 @@ release, or from source with `cargo install --git`.
 - macOS or Linux.
 - Each GitHub release ships `tm-<target>.tar.gz` for `aarch64-apple-darwin`, `x86_64-apple-darwin`,
   `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`, and Homebrew installs the right one.
-- For the source install: Rust 1.85+ and C and C++ compilers (SQLite is built from source).
+- For the source install: Rust 1.98.1+ and C and C++ compilers (SQLite is built from source).
 - At least one configured model provider to run a turn; see [Providers](@/reference/providers.md).
 
 ## Homebrew (macOS and Linux)
@@ -42,8 +42,8 @@ tar -xzf tm-aarch64-apple-darwin.tar.gz
 ./tm-aarch64-apple-darwin/bin/tm --version
 ```
 
-Each tarball has a `.sha256` beside it. Or clone the repo and run `scripts/install.sh` (needs an authenticated
-[`gh`](https://cli.github.com/)). It detects your OS and architecture, downloads the matching asset, verifies its
+Each tarball has a `.sha256` beside it. Or clone the repo and run `scripts/install.sh` (no GitHub login
+needed). It detects your OS and architecture, downloads the matching asset, verifies its
 checksum and installs into `${PREFIX:-$HOME/.local}` (`bin/tm`, `share/tm/web`). Pass a tarball path to install
 from a local file instead.
 
