@@ -11,15 +11,20 @@ on:
       - "site/**"
       - "clients/web/**"
       - ".github/workflows/docs.yml"
+  # Pull requests run the build only, so a broken site or demo fails before it reaches main.
+  pull_request:
+    paths:
+      - "site/**"
+      - "clients/web/**"
+      - ".github/workflows/docs.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: pages
+  # One group for deploys; each pull request gets its own so it never displaces a pending deploy.
+  group: ${{ github.event_name == 'pull_request' && format('pages-{0}', github.ref) || 'pages' }}
   cancel-in-progress: false
 
 jobs:
@@ -51,12 +56,17 @@ jobs:
           test -s site/public/index.html
           test -s site/public/demo/index.html
           ls site/public/demo/assets | grep -q mockServer
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site/public
 
   deploy:
     needs: build
+    if: github.event_name != 'pull_request'
+    permissions:
+      pages: write
+      id-token: write
     runs-on: ubuntu-latest
     environment:
       name: github-pages
