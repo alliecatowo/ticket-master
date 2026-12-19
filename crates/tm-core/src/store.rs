@@ -72,7 +72,7 @@ use crate::decision::Decision;
 use crate::effect::{Effect, EffectGuard, EffectKey, EffectStatus};
 use crate::goal::{GoalState, GoalStep};
 use crate::graph::{DependencyEdge, DependencyGraph};
-use crate::lease::{Lease, LeaseStore, LeaseView};
+use crate::lease::{AcquireError, Lease, LeaseStore, LeaseView};
 use crate::machine;
 use crate::milestone::{Milestone, MilestoneStore};
 use crate::ticket::{
@@ -628,7 +628,7 @@ impl Store {
             crate::schema::migrate(&mut conn, clock.as_ref())?;
             Self::read_counters(&conn)?
         };
-        let ids: Arc<dyn IdSource> = Arc::new(CounterIds::with_artifact_entropy(counters));
+        let ids: Arc<dyn IdSource> = Arc::new(CounterIds::with_production_entropy(counters));
         Store::open_with_at(state_dir, clock, ids)
     }
 
@@ -1849,6 +1849,10 @@ impl Store {
 
     /// Acquire a lease on `ticket` for `holder` (`SPEC.md` §4.5). See
     /// [`crate::lease::LeaseStore::acquire`] for the pure precondition logic this wraps.
+    ///
+    /// Retries a bounded number of times if the [`IdSource`] emits an identifier already held by a
+    /// live lease row. [`Store::open_at`] seeds lease IDs from OS entropy, so the retry is a guard,
+    /// not the thing that keeps separate processes apart.
     pub fn acquire_lease(
         &self,
         ticket: &TicketId,
@@ -1858,6 +1862,7 @@ impl Store {
         ttl_seconds: u32,
         actor: ParticipantId,
     ) -> tm_types::Result<Vec<Event>> {
+        const MAX_LEASE_ID_RETRIES: usize = 8;
         let ticket = ticket.clone();
         self.run_command(move |view| {
             let t = view
@@ -1871,7 +1876,6 @@ impl Store {
                 }
             }
             let adapter = ViewAdapter(&view.leases);
-            let lease_id = LeaseId::new(self.ids.next(IdKind::Lease).as_str())?;
             let now = self.clock.now();
             let epoch = view
                 .leases
@@ -1880,20 +1884,40 @@ impl Store {
                 .map(|l| l.epoch + 1)
                 .max()
                 .unwrap_or(0);
-            let lease = LeaseStore::acquire(
-                t.state,
-                &t.authority,
-                &adapter,
-                lease_id,
-                ticket.clone(),
-                holder.clone(),
-                authority,
-                resources,
-                now,
-                ttl_seconds,
-                epoch,
-            )
-            .map_err(|e| TmError::conflict(e.to_string()))?;
+            let mut lease = None;
+            for _ in 0..MAX_LEASE_ID_RETRIES {
+                let lease_id = LeaseId::new(self.ids.next(IdKind::Lease).as_str())?;
+                match LeaseStore::acquire(
+                    t.state,
+                    &t.authority,
+                    &adapter,
+                    lease_id,
+                    ticket.clone(),
+                    holder.clone(),
+                    authority.clone(),
+                    resources.clone(),
+                    now,
+                    ttl_seconds,
+                    epoch,
+                ) {
+                    Ok(acquired) => {
+                        lease = Some(acquired);
+                        break;
+                    }
+                    Err(AcquireError::DuplicateLeaseId { .. }) => continue,
+                    Err(
+                        e @ (AcquireError::AlreadyLeased { .. }
+                        | AcquireError::NotReady(_)
+                        | AcquireError::AuthorityNotContained(_)
+                        | AcquireError::ResourceConflict(_)),
+                    ) => return Err(TmError::conflict(e.to_string())),
+                }
+            }
+            let lease = lease.ok_or_else(|| {
+                TmError::conflict(format!(
+                    "could not allocate a unique live lease id for {ticket} after {MAX_LEASE_ID_RETRIES} attempts"
+                ))
+            })?;
             let to = machine::transition(t.state, Trigger::LeaseAcquired)
                 .map_err(|e| TmError::InvalidTransition(e.to_string()))?;
             Ok(vec![
@@ -4503,6 +4527,348 @@ mod tests {
             TicketState::Leased
         );
         assert_eq!(view.leases.len(), 1);
+    }
+
+    struct ScriptedLeaseIds {
+        inner: CounterIds,
+        lease_ids: std::sync::Mutex<std::collections::VecDeque<String>>,
+        fallback: String,
+    }
+
+    impl ScriptedLeaseIds {
+        fn new(sequence: &[&str], fallback: &str) -> Self {
+            Self {
+                inner: CounterIds::new(),
+                lease_ids: std::sync::Mutex::new(
+                    sequence.iter().map(|s| (*s).to_string()).collect(),
+                ),
+                fallback: fallback.to_string(),
+            }
+        }
+    }
+
+    impl IdSource for ScriptedLeaseIds {
+        fn next(&self, kind: IdKind) -> Id {
+            if kind == IdKind::Lease {
+                let mut queue = self.lease_ids.lock().unwrap();
+                let next = queue.pop_front().unwrap_or_else(|| self.fallback.clone());
+                Id::new(next)
+            } else {
+                self.inner.next(kind)
+            }
+        }
+
+        fn random_hex(&self, n: usize) -> String {
+            self.inner.random_hex(n)
+        }
+    }
+
+    /// Every CLI invocation reopens the store, so reopening must not replay the same lease IDs.
+    #[test]
+    fn acquire_lease_stays_unique_across_reopens() {
+        let dir = TempDir::new().unwrap();
+        let mut ids = std::collections::BTreeSet::new();
+        for n in 0..12 {
+            let store = Store::open_at(dir.path()).unwrap();
+            let ticket = create_root_ticket(&store);
+            store.activate(&ticket, actor()).unwrap();
+            let holder = ParticipantId::new(format!("agent:test/worker-{n}")).unwrap();
+            store
+                .acquire_lease(&ticket, holder, Authority::none(), vec![], 600, actor())
+                .expect("a reopened store can still lease");
+            ids.extend(store.view().unwrap().leases.keys().cloned());
+        }
+        let view = Store::open_at(dir.path()).unwrap().view().unwrap();
+        assert_eq!(view.leases.len(), 12, "no live lease row was overwritten");
+        assert_eq!(ids.len(), 12);
+    }
+
+    #[test]
+    fn acquire_lease_retries_past_colliding_live_lease_id() {
+        let dir = TempDir::new().unwrap();
+        let l1 = "L-000000000001";
+        let l2 = "L-000000000002";
+        let ids: Arc<dyn IdSource> = Arc::new(ScriptedLeaseIds::new(&[l1, l1, l2], l2));
+        let store = Store::open_with(dir.path(), Arc::new(FixedClock::epoch()), ids).unwrap();
+
+        let t1 = create_root_ticket(&store);
+        let t2 = create_root_ticket(&store);
+        store.activate(&t1, actor()).unwrap();
+        store.activate(&t2, actor()).unwrap();
+
+        let holder_1 = ParticipantId::new("agent:test/worker-1").unwrap();
+        let holder_2 = ParticipantId::new("agent:test/worker-2").unwrap();
+
+        store
+            .acquire_lease(
+                &t1,
+                holder_1.clone(),
+                Authority::none(),
+                vec![],
+                60,
+                actor(),
+            )
+            .expect("T-1 should acquire L-1");
+        store
+            .acquire_lease(
+                &t2,
+                holder_2.clone(),
+                Authority::none(),
+                vec![],
+                60,
+                actor(),
+            )
+            .expect("T-2 should skip colliding L-1 and acquire L-2");
+
+        let view = store.view().unwrap();
+        assert_eq!(view.leases.len(), 2);
+
+        let lease_1_id = LeaseId::new(l1).unwrap();
+        let lease_2_id = LeaseId::new(l2).unwrap();
+        let lease_1 = view
+            .leases
+            .get(&lease_1_id)
+            .expect("T-1's L-1 row must remain live and untouched");
+        assert_eq!(lease_1.ticket, t1);
+        assert_eq!(lease_1.holder, holder_1);
+
+        let lease_2 = view
+            .leases
+            .get(&lease_2_id)
+            .expect("T-2 must be granted L-2");
+        assert_eq!(lease_2.ticket, t2);
+        assert_eq!(lease_2.holder, holder_2);
+
+        assert_eq!(view.tickets.get(&t1).unwrap().state, TicketState::Leased);
+        assert_eq!(view.tickets.get(&t2).unwrap().state, TicketState::Leased);
+    }
+
+    #[test]
+    fn acquire_lease_rejects_permanently_colliding_lease_id_without_mutating_state() {
+        let dir = TempDir::new().unwrap();
+        let l1 = "L-000000000001";
+        let ids: Arc<dyn IdSource> = Arc::new(ScriptedLeaseIds::new(&[], l1));
+        let store = Store::open_with(dir.path(), Arc::new(FixedClock::epoch()), ids).unwrap();
+
+        let t1 = create_root_ticket(&store);
+        let t2 = create_root_ticket(&store);
+        store.activate(&t1, actor()).unwrap();
+        store.activate(&t2, actor()).unwrap();
+
+        let holder_1 = ParticipantId::new("agent:test/worker-1").unwrap();
+        let holder_2 = ParticipantId::new("agent:test/worker-2").unwrap();
+
+        store
+            .acquire_lease(
+                &t1,
+                holder_1.clone(),
+                Authority::none(),
+                vec![],
+                60,
+                actor(),
+            )
+            .expect("T-1 should acquire L-1");
+
+        let (_, head_before) = store.view_with_head().unwrap();
+        let err = store
+            .acquire_lease(&t2, holder_2, Authority::none(), vec![], 60, actor())
+            .unwrap_err();
+        assert!(
+            matches!(err, TmError::Conflict(_)),
+            "permanent collision must fail with Conflict, got: {err}"
+        );
+
+        let (view, head_after) = store.view_with_head().unwrap();
+        assert_eq!(
+            head_after, head_before,
+            "failed acquisition must emit zero events"
+        );
+        assert_eq!(view.leases.len(), 1);
+
+        let lease_1_id = LeaseId::new(l1).unwrap();
+        let lease_1 = view
+            .leases
+            .get(&lease_1_id)
+            .expect("T-1's L-1 row must remain intact");
+        assert_eq!(lease_1.ticket, t1);
+        assert_eq!(lease_1.holder, holder_1);
+
+        let t2_row = view.tickets.get(&t2).unwrap();
+        assert_eq!(t2_row.state, TicketState::Ready);
+        assert_eq!(t2_row.attempts, 0);
+    }
+
+    #[test]
+    fn acquire_lease_reports_domain_errors_before_retrying_colliding_lease_id() {
+        let dir = TempDir::new().unwrap();
+        let l1 = "L-000000000001";
+        let ids: Arc<dyn IdSource> = Arc::new(ScriptedLeaseIds::new(&[], l1));
+        let store = Store::open_with(dir.path(), Arc::new(FixedClock::epoch()), ids).unwrap();
+
+        let t1 = create_root_ticket(&store);
+        let t2_draft = create_root_ticket(&store);
+        store.activate(&t1, actor()).unwrap();
+
+        let holder_1 = ParticipantId::new("agent:test/worker-1").unwrap();
+        let holder_2 = ParticipantId::new("agent:test/worker-2").unwrap();
+        store
+            .acquire_lease(&t1, holder_1, Authority::none(), vec![], 60, actor())
+            .expect("T-1 should acquire L-1");
+
+        let already_err = store
+            .acquire_lease(
+                &t1,
+                holder_2.clone(),
+                Authority::none(),
+                vec![],
+                60,
+                actor(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(already_err, TmError::Conflict(_))
+                && already_err.to_string().contains("already being worked by"),
+            "already-leased ticket must report AlreadyLeased even with colliding IDs, got: {already_err}"
+        );
+
+        let draft_err = store
+            .acquire_lease(&t2_draft, holder_2, Authority::none(), vec![], 60, actor())
+            .unwrap_err();
+        assert!(
+            matches!(draft_err, TmError::Conflict(_))
+                && draft_err.to_string().contains("is not Ready"),
+            "Draft ticket must report NotReady even with colliding IDs, got: {draft_err}"
+        );
+    }
+
+    #[test]
+    fn acquire_lease_multi_ticket_collision_survives_release_expiry_heartbeat_and_rebuild() {
+        let dir = TempDir::new().unwrap();
+        let l1 = "L-000000000001";
+        let l2 = "L-000000000002";
+        let l3 = "L-000000000003";
+        let l4 = "L-000000000004";
+        let clock = Arc::new(FixedClock::epoch());
+        let ids: Arc<dyn IdSource> = Arc::new(ScriptedLeaseIds::new(&[l1, l1, l2, l3, l3, l4], l4));
+        let store = Store::open_with(dir.path(), clock.clone(), ids).unwrap();
+
+        let t1 = create_root_ticket(&store);
+        let t2 = create_root_ticket(&store);
+        store.activate(&t1, actor()).unwrap();
+        store.activate(&t2, actor()).unwrap();
+
+        let holder_1 = ParticipantId::new("agent:test/worker-1").unwrap();
+        let holder_2 = ParticipantId::new("agent:test/worker-2").unwrap();
+        let lease_1_id = LeaseId::new(l1).unwrap();
+        let lease_2_id = LeaseId::new(l2).unwrap();
+        let lease_3_id = LeaseId::new(l3).unwrap();
+        let lease_4_id = LeaseId::new(l4).unwrap();
+
+        // Part A: T-1 acquires L-1, T-2 collides on L-1 and retries to L-2; releasing T-1 leaves
+        // T-2 live so T-2 can heartbeat past original TTL and then release cleanly.
+        store
+            .acquire_lease(
+                &t1,
+                holder_1.clone(),
+                Authority::none(),
+                vec![],
+                60,
+                actor(),
+            )
+            .expect("T-1 acquires L-1");
+        store
+            .acquire_lease(
+                &t2,
+                holder_2.clone(),
+                Authority::none(),
+                vec![],
+                60,
+                actor(),
+            )
+            .expect("T-2 retries past L-1 to L-2");
+
+        store
+            .release(&lease_1_id, holder_1.clone())
+            .expect("release T-1 L-1");
+        let view = store.view().unwrap();
+        assert_eq!(view.tickets[&t1].state, TicketState::Ready);
+        assert_eq!(view.tickets[&t2].state, TicketState::Leased);
+        assert_eq!(view.leases.len(), 1);
+        assert_eq!(view.leases[&lease_2_id].ticket, t2);
+        assert_eq!(view.leases[&lease_2_id].holder, holder_2);
+
+        clock.advance_seconds(30);
+        store
+            .heartbeat(&lease_2_id, holder_2.clone())
+            .expect("T-2 heartbeat on L-2 should succeed");
+        clock.advance_seconds(40);
+        let expired = store.expire_leases().expect("expire sweep");
+        assert!(
+            expired.is_empty(),
+            "refreshed L-2 must stay live past original TTL"
+        );
+        store
+            .release(&lease_2_id, holder_2.clone())
+            .expect("release T-2 L-2");
+        let view = store.view().unwrap();
+        assert!(view.leases.is_empty());
+        assert_eq!(view.tickets[&t1].state, TicketState::Ready);
+        assert_eq!(view.tickets[&t2].state, TicketState::Ready);
+
+        // Part B: T-1 acquires L-3 (ttl 30s), T-2 collides on L-3 and retries to L-4 (ttl 60s);
+        // expiring T-1 leaves T-2 intact for heartbeat and release.
+        store
+            .acquire_lease(
+                &t1,
+                holder_1.clone(),
+                Authority::none(),
+                vec![],
+                30,
+                actor(),
+            )
+            .expect("T-1 acquires L-3");
+        store
+            .acquire_lease(
+                &t2,
+                holder_2.clone(),
+                Authority::none(),
+                vec![],
+                60,
+                actor(),
+            )
+            .expect("T-2 retries past L-3 to L-4");
+
+        clock.advance_seconds(35);
+        let expired = store.expire_leases().expect("expire T-1 only");
+        assert!(!expired.is_empty());
+        let view = store.view().unwrap();
+        assert_eq!(view.tickets[&t1].state, TicketState::Ready);
+        assert_eq!(view.tickets[&t2].state, TicketState::Leased);
+        assert_eq!(view.leases.len(), 1);
+        assert_eq!(view.leases[&lease_4_id].ticket, t2);
+        assert_eq!(view.leases[&lease_4_id].holder, holder_2);
+
+        let dead_hb = store.heartbeat(&lease_3_id, holder_1).unwrap_err();
+        assert!(
+            matches!(dead_hb, TmError::NotFound { .. }),
+            "expired L-3 must be gone, got: {dead_hb}"
+        );
+        store
+            .heartbeat(&lease_4_id, holder_2.clone())
+            .expect("T-2 heartbeat on L-4 should succeed after T-1 expiry");
+        store
+            .release(&lease_4_id, holder_2)
+            .expect("release T-2 L-4");
+
+        store.rebuild().expect("rebuild from event log");
+        let rebuilt = store.view().unwrap();
+        assert!(rebuilt.leases.is_empty());
+        assert_eq!(rebuilt.tickets[&t1].state, TicketState::Ready);
+        assert_eq!(rebuilt.tickets[&t2].state, TicketState::Ready);
+        assert!(
+            crate::invariants::check_invariants(&rebuilt).is_empty(),
+            "rebuilt multi-ticket lease history must satisfy all invariants"
+        );
     }
 
     /// SPEC.md §17 invariant 5: a dead worker cannot block the project.
