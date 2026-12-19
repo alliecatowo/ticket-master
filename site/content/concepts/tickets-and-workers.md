@@ -60,7 +60,7 @@ can also drive it yourself:
 
 ```sh
 tm run T-1          # work one ticket in the foreground, printing each step
-tm sched run        # run the scheduler loop until nothing is left
+tm sched run        # run the scheduler loop until you stop it
 ```
 
 A worker takes a **lease** on the ticket, so two workers never edit the same one. If a worker dies, its

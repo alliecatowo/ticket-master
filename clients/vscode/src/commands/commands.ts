@@ -1,4 +1,5 @@
 import { TicketmasterApiError, type TicketmasterClient, type TransitionCommand } from "@ticketmaster/client";
+import { execFile } from "node:child_process";
 import * as vscode from "vscode";
 import type { DecisionCodeLensProvider } from "../codelens/decisionCodeLensProvider";
 import type { LeaseDecorationProvider } from "../leases/leaseDecorationProvider";
@@ -355,17 +356,28 @@ export function registerCommands(
       const selection = editor.document.getText(editor.selection);
       if (!selection.trim()) {
         void vscode.window.showWarningMessage(
-          "Select some text before running tm on it.",
+          "Select some text to dispatch.",
         );
         return;
       }
-      const terminal =
-        vscode.window.terminals.find((t) => t.name === "tm") ??
-        vscode.window.createTerminal("tm");
-      terminal.show();
-      // `tm` (SPEC.md 15) reads free-form objectives from argv; quoting keeps
-      // the selection as a single shell argument.
-      terminal.sendText(`tm run -- ${JSON.stringify(selection)}`, true);
+      // No shell: the selection is file content, so it goes to `tm` as one argv entry.
+      const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      try {
+        const output = await new Promise<string>((resolve, reject) => {
+          execFile("tm", ["ticket", "dispatch", "--", selection], { cwd }, (error, stdout, stderr) =>
+            error ? reject(new Error(stderr.trim() || error.message)) : resolve(stdout.trim()),
+          );
+        });
+        void vscode.window.showInformationMessage(output);
+      } catch (error) {
+        await showCommandError("Could not dispatch the selection", error, deps);
+        return;
+      }
+      try {
+        await refreshAll(deps);
+      } catch (error) {
+        await showCommandError("Ticket dispatched, but refresh failed", error, deps, "warning");
+      }
     }),
   );
 }

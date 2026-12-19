@@ -965,6 +965,11 @@ impl AgentSession {
 
             match parse_command(input) {
                 Command::Exit => break,
+                Command::Help => self.renderer.note(PLAIN_HELP),
+                Command::Detach => {
+                    self.detach_ticket();
+                    self.renderer.note("detached");
+                }
                 Command::Attach(ticket) => match self.attach_ticket(ticket.clone()) {
                     Ok(()) => self.renderer.note(&format!("attached to {ticket}")),
                     Err(e) => self.renderer.error(&e),
@@ -974,9 +979,8 @@ impl AgentSession {
                     Err(e) => self.renderer.error(&e),
                 },
                 Command::Unknown(cmd) => {
-                    self.renderer.note(&format!(
-                        "unrecognized command: {cmd} (try /attach, /decide, /exit)"
-                    ));
+                    self.renderer
+                        .note(&format!("unrecognized command: {cmd} (try /help)"));
                 }
                 Command::Turn(prompt) => {
                     if let Err(e) = self.run_turn(&prompt, true).await {
@@ -1584,11 +1588,19 @@ enum Command {
     Decide(String),
     /// `/exit`
     Exit,
+    /// `/help`
+    Help,
+    /// `/detach`
+    Detach,
     /// A slash command this loop doesn't recognize.
     Unknown(String),
     /// Ordinary input: a prompt for the model.
     Turn(String),
 }
+
+/// What `/help` prints in the plain loop, which has only these commands.
+const PLAIN_HELP: &str = "/attach <ticket>, /detach, /decide <text>, /help, /exit. \
+The other slash commands need the full-screen chat (run tm in a terminal, without --plain).";
 
 /// Parse one line of interactive input into a [`Command`]. Anything not starting with `/` is a
 /// [`Command::Turn`]; unrecognized slash commands become [`Command::Unknown`] rather than being
@@ -1603,6 +1615,8 @@ fn parse_command(line: &str) -> Command {
     };
     match name {
         "exit" | "quit" => Command::Exit,
+        "help" => Command::Help,
+        "detach" => Command::Detach,
         "attach" => match arg.parse::<TicketId>() {
             Ok(id) => Command::Attach(id),
             Err(_) => Command::Unknown(line.to_string()),
@@ -3052,6 +3066,8 @@ mod tests {
     fn parse_command_recognizes_exit() {
         assert_eq!(parse_command("/exit"), Command::Exit);
         assert_eq!(parse_command("/quit"), Command::Exit);
+        assert_eq!(parse_command("/help"), Command::Help);
+        assert_eq!(parse_command("/detach"), Command::Detach);
     }
 
     #[test]

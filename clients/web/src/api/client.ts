@@ -13,7 +13,7 @@ import type {
 export interface TicketmasterClientOptions {
   /** Base URL for the API. Empty string means same-origin (the `tm serve` deployment story). */
   baseUrl?: string;
-  /** Bearer token, required only when `tm-server` is bound to a non-loopback address. */
+  /** Bearer token. `tm serve` requires one on every bind, loopback included. */
   token?: string;
   /** Injectable for tests; defaults to `window.fetch`. */
   fetchImpl?: typeof fetch;
@@ -58,7 +58,7 @@ export function describeError(err: unknown): string {
   if (err instanceof HttpError) {
     if (err.status === 403) return `Not allowed: ${stripPrefix(err.message)}`;
     if (err.status === 409) return `Can't do that now: ${stripPrefix(err.message)}`;
-    if (err.status === 401) return "The server wants a token (it is bound to a non-loopback address).";
+    if (err.status === 401) return "The server wants a token. Open the link from `tm serve --open`, or add #token=<token> to this URL.";
     return err.message;
   }
   if (err instanceof TypeError) return "Couldn't reach tm serve. Is it still running?";

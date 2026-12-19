@@ -16,7 +16,7 @@ under `$TM_HOME/projects/` (default `$HOME/.tm`), and touches nothing in your wo
 
 ```sh
 tm init              # create .tm/ in this directory
-tm project           # show where this project's state lives
+tm project show      # show where this project's state lives
 tm doctor            # invariants, hash-chain, index health, provider and permission probes
 ```
 

@@ -10,8 +10,9 @@ open/review/claim/submit/record against a running `tm-server`.
 
 Set `ticketmaster.serverUrl` to the server URL, including the reverse-proxy
 path if one is in use. The default is
-`http://127.0.0.1:4180`. Use HTTPS for remote servers. Run **Ticketmaster:
-Set Server Token** and enter the bearer token issued by that server. Use the
+`http://127.0.0.1:4180`; `tm serve` picks a random port unless told otherwise, so start
+it with `tm serve --addr 127.0.0.1:4180`. Use HTTPS for remote servers. Run **Ticketmaster:
+Set Server Token** and enter that server's bearer token (`.tm/serve.token` in the project). Use the
 same command to replace an expired or rejected token.
 
 VS Code stores the token in SecretStorage for that server origin and path. The prompt masks
@@ -56,9 +57,9 @@ The extension refreshes state on demand and on editor events.
   `HumanAttestation`), `ticketmaster.recordDecision` (prompts for
   subject/decision/reason, tags the active file as an affected doc; also used to
   show an existing decision's detail when invoked from a CodeLens),
-  `ticketmaster.runOnSelection` (sends the selection to a `tm` terminal — this
-  shells out to the `tm` CLI from SPEC.md 15, it does not call `tm-server`
-  directly), and `ticketmaster.refresh`.
+  `ticketmaster.runOnSelection` (dispatches the selection as a ticket with
+  `tm ticket dispatch` in the workspace folder, without a shell; it does not call
+  `tm-server` directly), and `ticketmaster.refresh`.
 - **Activity bar view + `package.json` contributes**: a "Ticketmaster"
   activity bar container with the milestones tree view, the commands
   above, context-menu wiring (open/review/claim on tree items,
