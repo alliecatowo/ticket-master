@@ -13,7 +13,7 @@ client. The GitHub repo (`alliecatowo/ticket-master`) and its release assets are
 - `curl` and `tar`, for `scripts/install.sh`. Release assets are public, so no GitHub login is
   needed. An authenticated [`gh`](https://cli.github.com/) is optional and only used to verify the
   build provenance attestation.
-- For the source install: Rust (see `rust-toolchain.toml`, currently 1.85+), a C and a C++ compiler
+- For the source install: Rust 1.98.1+ (the version `rust-toolchain.toml` pins), a C and a C++ compiler
   (`rusqlite` builds SQLite from source via its `bundled` feature; the tokenizer dependency
   `esaxx-rs` needs a C++ compiler).
 - At least one configured model provider to actually run a turn — see "Provider setup" below.

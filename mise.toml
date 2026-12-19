@@ -2,7 +2,8 @@
 go = "latest"
 node = "latest"
 pnpm = "latest"
-rust = "latest"
+# Keep in step with rust-toolchain.toml and Cargo.toml's rust-version.
+rust = "1.98.1"
 rust-analyzer = "latest"
 uv = "latest"
 # The binaries the LSP/zvec-grep Claude Code plugins need on $PATH (CLAUDE.md's "Code

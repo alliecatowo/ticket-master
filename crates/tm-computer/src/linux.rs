@@ -740,7 +740,7 @@ fn own_clipboard_selection(display: &str, text: &str) -> TmResult<()> {
 fn bgrx_to_rgba(data: &[u8], width: u32, height: u32) -> Vec<u8> {
     let want = (width as usize) * (height as usize);
     let mut out = Vec::with_capacity(want * 4);
-    let mut pixels = data.chunks_exact(4);
+    let mut pixels = data.as_chunks::<4>().0.iter();
     for _ in 0..want {
         match pixels.next() {
             Some(px) => {
