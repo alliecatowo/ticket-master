@@ -10,9 +10,9 @@ client. The GitHub repo (`alliecatowo/ticket-master`) and its release assets are
   `x86_64-unknown-linux-gnu`) on every `vX.Y.Z` tag push, and updates the Homebrew formula.
   `brew install alliecatowo/tap/ticket-master` is the shortest path; `mise run release`
   (`scripts/release.sh`) builds the same tarball layout locally.
-- [`gh`](https://cli.github.com/), authenticated (`gh auth login`), for `scripts/install.sh`, which
-  downloads through `gh release download`. Release assets are public, so you can also fetch a
-  tarball with a plain `curl` and pass its path to the script (see below).
+- `curl` and `tar`, for `scripts/install.sh`. Release assets are public, so no GitHub login is
+  needed. An authenticated [`gh`](https://cli.github.com/) is optional and only used to verify the
+  build provenance attestation.
 - For the source install: Rust (see `rust-toolchain.toml`, currently 1.85+), a C and a C++ compiler
   (`rusqlite` builds SQLite from source via its `bundled` feature; the tokenizer dependency
   `esaxx-rs` needs a C++ compiler).
@@ -23,13 +23,15 @@ client. The GitHub repo (`alliecatowo/ticket-master`) and its release assets are
 ### 1. Release tarball + install script (recommended)
 
 ```sh
-gh auth login                 # once, if you haven't already (the script uses gh)
 scripts/install.sh
 ```
 
 This detects your OS/arch, downloads the matching `tm-<target-triple>.tar.gz` release
-asset via `gh release download`, verifies its `.sha256`, and installs into
+asset with `curl`, verifies its `.sha256`, and installs into
 `${PREFIX:-$HOME/.local}` (`bin/tm`, `share/tm/web`).
+
+The script also checks the build provenance attestation when an authenticated `gh` is available,
+and only warns if it cannot. Set `TM_REQUIRE_ATTESTATION=1` to refuse to install in that case.
 
 To install from a tarball you already have — e.g. one built locally with `mise run release`, or
 downloaded by hand — pass its path instead of downloading:
