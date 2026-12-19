@@ -539,7 +539,7 @@ impl MockDecisionProvider {
                     }
                 }
                 Question::Noul { .. } => Answer {
-                    value: AnswerValue::Noul(mixed % 2 == 0),
+                    value: AnswerValue::Noul(mixed.is_multiple_of(2)),
                     confidence: 0.9,
                     probabilities: vec![],
                 },
