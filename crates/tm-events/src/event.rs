@@ -155,6 +155,31 @@ pub fn canonical_body(
     correlation: Option<&str>,
     payload: &Payload,
 ) -> tm_types::Result<Vec<u8>> {
+    canonical_body_from_json(
+        ts,
+        kind,
+        subject,
+        actor,
+        session,
+        causation,
+        correlation,
+        payload.to_json()?,
+    )
+}
+
+/// [`canonical_body`] over an already-serialized payload. Chain verification hashes the stored
+/// JSON through this, so a key that typed decoding would drop still breaks the chain.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn canonical_body_from_json(
+    ts: Timestamp,
+    kind: EventKind,
+    subject: &Id,
+    actor: &ParticipantId,
+    session: Option<&SessionId>,
+    causation: Option<u64>,
+    correlation: Option<&str>,
+    payload: Value,
+) -> tm_types::Result<Vec<u8>> {
     let canonical = CanonicalBody {
         ts,
         kind,
@@ -163,7 +188,7 @@ pub fn canonical_body(
         session,
         causation,
         correlation,
-        payload: payload.to_json()?,
+        payload,
     };
     serde_json::to_vec(&canonical).map_err(Into::into)
 }

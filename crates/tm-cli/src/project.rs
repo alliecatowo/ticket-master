@@ -1097,19 +1097,9 @@ fn verify_promotion(
     }
     drop(dest_log);
 
-    // `Store::rebuild` drops every materialized table and replays it purely from the event log —
-    // and the event log alone cannot reconstruct an artifact's `hash`/`bytes_len`:
-    // `ArtifactCreated`'s payload never carries them, `Store::store_artifact`'s real values land
-    // via a side-channel SQL write in the *same* live transaction (see
-    // `tm-core/src/materialize.rs`'s own comment on `ArtifactCreated`'s "placeholder row"), and
-    // replay has no way to redo that side channel. Running `rebuild` straight against the real
-    // `dest_tm` would therefore permanently blank every artifact's `hash`/`bytes_len` in the
-    // project this promotion is about to hand back to the user — silently breaking the Phase 1-A
-    // relocated-artifact read fallback, which keys off `hash`. So this check runs against a
-    // throwaway scratch copy instead: the point of calling `rebuild`/`check_invariants` here is
-    // to prove the *event log itself* replays cleanly (catching a truncated or corrupt backup),
-    // not to leave the real promoted `project.db` with corrupted artifact metadata. The scratch
-    // copy is removed before this function returns, success or failure.
+    // Prove the copied event log replays cleanly (catching a truncated or corrupt backup) on a
+    // throwaway scratch copy, so this check never rewrites the project being handed back. The
+    // scratch copy is removed before this function returns, success or failure.
     let scratch_state_dir = dest_tm.join(".rebuild-scratch");
     let scratch_result = (|| -> tm_types::Result<()> {
         std::fs::create_dir_all(&scratch_state_dir)?;
@@ -4090,8 +4080,7 @@ mod tests {
             dest_artifact.hash,
             src_view.artifacts.get(&artifact_id).unwrap().hash,
             "the artifact's hash must survive promotion intact (see verify_promotion's own \
-             comment on why its rebuild/check_invariants pass runs against a scratch copy rather \
-             than the real destination, precisely to protect this)"
+             comment on why its rebuild/check_invariants pass runs against a scratch copy)"
         );
         let dest_bytes = match &dest_artifact.storage {
             tm_core::ArtifactStorage::OnDisk(path) => {

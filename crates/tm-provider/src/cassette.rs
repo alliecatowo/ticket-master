@@ -40,6 +40,10 @@ pub const CASSETTE_FORMAT_VERSION: u32 = 1;
 /// [`normalize_request`].
 pub const PATH_PLACEHOLDER: &str = "<CASSETTE_ROOT>";
 
+/// Placeholder for the date on the system prompt's `- Date:` line, so a recording still matches
+/// when replayed on a later day. See [`normalize_request`].
+pub const DATE_PLACEHOLDER: &str = "<CASSETTE_DATE>";
+
 /// A cassette file's first line: metadata about the whole recording.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CassetteHeader {
@@ -96,6 +100,19 @@ pub enum CassetteError {
     /// The file had no header line at all.
     #[error("cassette file has no header line")]
     MissingHeader,
+    /// The header declares a format version this build cannot read.
+    #[error("unsupported cassette format_version {0}")]
+    UnsupportedVersion(u32),
+    /// An entry is missing, repeated or out of order.
+    #[error("cassette line {line} has seq {found}, expected {expected}")]
+    OutOfOrder {
+        /// The 1-indexed line number.
+        line: usize,
+        /// The `seq` stored on that line.
+        found: u64,
+        /// The `seq` that position should have.
+        expected: u64,
+    },
     /// A header or entry failed to serialize back to JSON.
     #[error("failed to serialize cassette line: {0}")]
     Serialize(serde_json::Error),
@@ -142,13 +159,28 @@ impl Cassette {
             }
         };
 
-        let mut entries = Vec::new();
+        if header.format_version != CASSETTE_FORMAT_VERSION {
+            return Err(CassetteError::UnsupportedVersion(header.format_version));
+        }
+
+        let mut entries: Vec<CassetteEntry> = Vec::new();
         while let Some((idx, line_bytes)) = lines.next() {
             if line_bytes.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
             match serde_json::from_slice::<CassetteEntry>(line_bytes) {
-                Ok(entry) => entries.push(entry),
+                Ok(entry) => {
+                    // Replay serves entries by position, so a gap would answer the wrong call.
+                    let expected = entries.len() as u64;
+                    if entry.seq != expected {
+                        return Err(CassetteError::OutOfOrder {
+                            line: idx + 1,
+                            found: entry.seq,
+                            expected,
+                        });
+                    }
+                    entries.push(entry);
+                }
                 Err(source) => {
                     if !complete && lines.peek().is_none() {
                         // Cut off mid-write to this, the file's last line: stop here rather than
@@ -167,18 +199,21 @@ impl Cassette {
     }
 
     /// Write this cassette to `path` as JSONL in one shot: the header, then one line per entry, in
-    /// order. Prefer [`CassetteWriter`] for a recording made incrementally over time (e.g. during a
-    /// live `tm run --record`), since this truncates and rewrites the whole file and so offers no
-    /// protection against a kill mid-write; this method mainly serves tests and any one-shot
-    /// caller that already has every entry in hand.
+    /// order. The file is written beside `path` and renamed over it, so a kill mid-write leaves the
+    /// previous file (e.g. what [`CassetteWriter`] recorded so far) intact.
     pub fn write_jsonl(&self, path: &Path) -> Result<(), CassetteError> {
-        let mut file = std::fs::File::create(path)?;
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".tmp.{}", std::process::id()));
+        let tmp = path.with_file_name(name);
+        let mut file = std::fs::File::create(&tmp)?;
         let header_json = serde_json::to_string(&self.header).map_err(CassetteError::Serialize)?;
         writeln!(file, "{header_json}")?;
         for entry in &self.entries {
             let entry_json = serde_json::to_string(entry).map_err(CassetteError::Serialize)?;
             writeln!(file, "{entry_json}")?;
         }
+        file.sync_data()?;
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 }
@@ -227,20 +262,65 @@ impl CassetteWriter {
 /// recording run and any later run. Normalizing it out before hashing means two requests that
 /// differ only in that path hash equal, without needing every caller to pre-scrub its prompts.
 pub fn normalize_request(req: &CompletionRequest, root: &Path) -> CompletionRequest {
-    let root_str = root.to_string_lossy();
-    if root_str.is_empty() {
-        return req.clone();
-    }
     let mut normalized = req.clone();
-    normalized.system = normalized
+    // The root as given and as the filesystem resolves it (macOS `/var` is `/private/var`),
+    // longest first so the shorter spelling never rewrites part of the longer one.
+    let mut roots = vec![root.to_string_lossy().into_owned()];
+    if let Ok(canonical) = std::fs::canonicalize(root) {
+        roots.push(canonical.to_string_lossy().into_owned());
+    }
+    roots.retain(|r| !r.is_empty());
+    roots.sort_by_key(|r| std::cmp::Reverse(r.len()));
+    for root in &roots {
+        replace_root(&mut normalized, root);
+    }
+    normalized.system = normalized.system.map(|s| normalize_prompt_date(&s));
+    normalized
+}
+
+fn replace_root(req: &mut CompletionRequest, root_str: &str) {
+    req.system = req
         .system
-        .map(|s| s.replace(root_str.as_ref(), PATH_PLACEHOLDER));
-    for message in &mut normalized.messages {
+        .take()
+        .map(|s| s.replace(root_str, PATH_PLACEHOLDER));
+    for message in &mut req.messages {
         for block in &mut message.content {
-            normalize_content_block(block, root_str.as_ref());
+            normalize_content_block(block, root_str);
         }
     }
-    normalized
+}
+
+/// Replace the date on a `- Date: YYYY-MM-DD` line, leaving every other date alone.
+fn normalize_prompt_date(text: &str) -> String {
+    text.split('\n')
+        .map(|line| match line.strip_prefix("- Date: ") {
+            Some(date)
+                if date.len() == 10 && date.bytes().all(|b| b.is_ascii_digit() || b == b'-') =>
+            {
+                format!("- Date: {DATE_PLACEHOLDER}")
+            }
+            _ => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// True when `req` matches a recorded `expected` hash, including one recorded before the date and
+/// canonical root were normalized.
+pub(crate) fn matches_recorded(
+    req: &CompletionRequest,
+    root: &Path,
+    expected: RequestHash,
+) -> bool {
+    if hash_normalized_request(req, root) == expected {
+        return true;
+    }
+    let mut earlier = req.clone();
+    let root = root.to_string_lossy();
+    if !root.is_empty() {
+        replace_root(&mut earlier, &root);
+    }
+    hash_request(&earlier) == expected
 }
 
 /// Normalize a single [`ContentBlock`] in place, recursing into a `ToolResult`'s nested content
@@ -406,7 +486,9 @@ impl<P: Provider> Provider for RecordingProvider<P> {
             // means this one entry, and any after it, won't be durable on disk — the in-memory
             // `entries` list below still has it for a normal, non-killed finish.
             if let Some(writer) = &self.writer {
-                let _ = writer.lock().append(&entry);
+                if let Err(error) = writer.lock().append(&entry) {
+                    tracing::warn!(seq, %error, "failed to persist a cassette entry");
+                }
             }
             entries.push(entry);
         }
@@ -727,5 +809,60 @@ mod tests {
         // Cassette exhausted: falls through to Unscripted.
         let result3 = replayer.complete(make_request("/tmp/proj")).await;
         assert!(matches!(result3, Err(ProviderError::Unscripted(_))));
+    }
+
+    #[test]
+    fn read_jsonl_rejects_unknown_versions_and_out_of_order_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("c.jsonl");
+        let header = |v: u32| {
+            format!(
+                "{{\"format_version\":{v},\"harness_epoch\":null,\"recorded_at\":\"1970-01-01T00:00:00Z\"}}\n"
+            )
+        };
+        std::fs::write(&path, header(99)).expect("write");
+        assert!(matches!(
+            Cassette::read_jsonl(&path),
+            Err(CassetteError::UnsupportedVersion(99))
+        ));
+
+        let entry = CassetteEntry {
+            seq: 1,
+            role: Role::CoderFast,
+            provider_id: "test".into(),
+            request_hash: 0,
+            request: make_request("/tmp/a"),
+            completion: make_completion("one"),
+        };
+        let line = serde_json::to_string(&entry).expect("serialize");
+        std::fs::write(&path, format!("{}{line}\n", header(1))).expect("write");
+        assert!(matches!(
+            Cassette::read_jsonl(&path),
+            Err(CassetteError::OutOfOrder {
+                line: 2,
+                found: 1,
+                expected: 0
+            })
+        ));
+    }
+
+    #[test]
+    fn a_recording_matches_on_a_later_day_and_an_older_hash_still_matches() {
+        let request = |date: &str| {
+            let mut req = make_request("/tmp/proj");
+            req.system = Some(format!("# Environment\n- Date: {date}\n"));
+            req
+        };
+        let root = Path::new("/tmp/proj");
+        let recorded = hash_normalized_request(&request("2026-12-16"), root);
+        assert!(matches_recorded(&request("2026-12-17"), root, recorded));
+
+        let mut earlier = request("2026-12-16");
+        replace_root(&mut earlier, "/tmp/proj");
+        assert!(matches_recorded(
+            &request("2026-12-16"),
+            root,
+            hash_request(&earlier)
+        ));
     }
 }

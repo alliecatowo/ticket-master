@@ -232,24 +232,10 @@ fn rebuild_reproduces_byte_identical_state_over_200_events() {
         before.decisions, after.decisions,
         "decisions must survive rebuild byte-identical"
     );
-    // `Store::store_artifact` writes an artifact's `kind`/`bytes_len`/`hash` with a direct SQL
-    // write alongside (not through) the `artifact.created` event it appends — the one documented
-    // exception to "materialize::apply is the only writer" (see `tm-core::store`'s module docs).
-    // `materialize::apply`'s handling of that event only inserts a placeholder for those three
-    // columns to satisfy `NOT NULL`, so `rebuild()` cannot recover them from the log alone; `id`,
-    // `media_type` and `storage` (which the payload does carry) still round-trip exactly. This
-    // is a known gap against SPEC.md §17 invariant 2 in `tm-core` itself, not something this
-    // suite can paper over without touching a crate it doesn't own.
-    for (id, before_artifact) in &before.artifacts {
-        let after_artifact = after
-            .artifacts
-            .get(id)
-            .unwrap_or_else(|| panic!("artifact {id} missing after rebuild"));
-        assert_eq!(before_artifact.id, after_artifact.id);
-        assert_eq!(before_artifact.media_type, after_artifact.media_type);
-        assert_eq!(before_artifact.storage, after_artifact.storage);
-    }
-    assert_eq!(before.artifacts.len(), after.artifacts.len());
+    assert_eq!(
+        before.artifacts, after.artifacts,
+        "artifacts must survive rebuild byte-identical (including kind, bytes_len, hash, meta)"
+    );
     assert_eq!(
         before.evidence, after.evidence,
         "evidence must survive rebuild byte-identical"

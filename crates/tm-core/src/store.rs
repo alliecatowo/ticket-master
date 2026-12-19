@@ -197,7 +197,7 @@ pub struct DocRow {
 /// an incremental pull `since` cursor from this row alone. `content_hash` (mirror-persist-
 /// content-hash-for-idempotency) is the one exception: [`Store::set_mirror_content_hash`] writes
 /// it directly onto the row outside the normal event-replay path (see that method's doc
-/// comment), so it survives a process restart but not a `tm rebuild`/replay. `mirror_links.ticket`
+/// comment), so it survives a process restart and [`Store::rebuild`], but not a replay into a fresh database. `mirror_links.ticket`
 /// is also the table's primary key, so a ticket mirrored to more than one adapter only has the
 /// most recently synced adapter's link visible here; this is a pre-existing `crate::schema`
 /// limitation, not something a caller can work around from this read API.
@@ -503,6 +503,60 @@ fn decode_artifact_storage(text: &str) -> tm_types::Result<ArtifactStorage> {
         Err(TmError::storage(format!(
             "corrupt artifact storage descriptor: {text:?}"
         )))
+    }
+}
+
+/// What the materialized tables hold that replay cannot derive: an artifact's
+/// `kind`/`bytes_len`/`hash`/`meta`, a mirror link's `content_hash`, a harness epoch's
+/// `benchmark_json`, and the `workflows` table. [`Store::rebuild`] carries these across.
+struct Sidecars(Vec<(&'static str, Vec<Vec<rusqlite::types::Value>>)>);
+
+impl Sidecars {
+    /// Each pair is a query and the statement that puts one of its rows back after replay.
+    const QUERIES: [(&'static str, &'static str); 4] = [
+        (
+            "SELECT id, kind, bytes_len, hash, meta FROM artifacts WHERE hash != ''",
+            "UPDATE artifacts SET kind = ?2, bytes_len = ?3, hash = ?4, meta = ?5 WHERE id = ?1",
+        ),
+        (
+            "SELECT ticket, remote_system, content_hash FROM mirror_links
+             WHERE content_hash IS NOT NULL",
+            "UPDATE mirror_links SET content_hash = ?3 WHERE ticket = ?1 AND remote_system = ?2",
+        ),
+        (
+            "SELECT epoch, benchmark_json FROM harness_epochs WHERE benchmark_json IS NOT NULL",
+            "UPDATE harness_epochs SET benchmark_json = ?2 WHERE epoch = ?1",
+        ),
+        (
+            "SELECT content_hash, name, version, source, registered_at FROM workflows",
+            "INSERT INTO workflows (content_hash, name, version, source, registered_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        ),
+    ];
+
+    fn read(conn: &rusqlite::Connection) -> tm_types::Result<Self> {
+        let mut tables = Vec::new();
+        for (select, restore) in Self::QUERIES {
+            let mut stmt = conn.prepare(select).map_err(storage_err)?;
+            let columns = stmt.column_count();
+            let rows = stmt
+                .query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+                .map_err(storage_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(storage_err)?;
+            tables.push((restore, rows));
+        }
+        Ok(Sidecars(tables))
+    }
+
+    fn restore(self, conn: &rusqlite::Connection) -> tm_types::Result<()> {
+        for (statement, rows) in self.0 {
+            for row in rows {
+                conn.execute(statement, rusqlite::params_from_iter(row))
+                    .map_err(storage_err)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2836,6 +2890,7 @@ impl Store {
     /// `TmError::invariant` if `seq` is `0` or exceeds the log's current head — a caller asking
     /// to replay to a point that cannot exist, rather than being silently clamped.
     pub fn view_as_of(&self, seq: u64) -> tm_types::Result<ProjectView> {
+        self.verify_chain_intact()?;
         let head = self.log.head()?;
         if seq == 0 || seq > head {
             return Err(TmError::invariant(format!(
@@ -2861,8 +2916,15 @@ impl Store {
     /// Drop every materialized table and replay the entire event log from `seq` 0 through
     /// [`crate::materialize::replay`], reproducing byte-identical materialized state by
     /// construction (both this path and the live per-event path call the same `apply`).
+    ///
+    /// Refuses, touching nothing, when the event log's hash chain does not verify. Columns and
+    /// tables that no event carries are kept across the replay (see [`Sidecars`]).
     pub fn rebuild(&self) -> tm_types::Result<()> {
+        // The write lock is taken first, so no append can land between the check and the replay.
         let tx = self.log.begin()?;
+        self.verify_chain_intact()?;
+        crate::schema::create_views(tx.raw())?;
+        let sidecars = Sidecars::read(tx.raw())?;
         crate::schema::drop_views(tx.raw())?;
         crate::schema::create_views(tx.raw())?;
         let mut seq = 1u64;
@@ -2874,6 +2936,7 @@ impl Store {
             crate::materialize::replay(&tx, &batch)?;
             seq += batch.len() as u64;
         }
+        sidecars.restore(tx.raw())?;
         // `IdSource` carries no `Any` bound, so a generically-injected `self.ids` cannot be
         // downcast back to `CounterIds` here to restore its high-water marks in place; a caller
         // that needs that guarantee after `rebuild` should reopen via `Store::open`/
@@ -2881,6 +2944,20 @@ impl Store {
         // on a fresh open.
         tx.commit()?;
         Ok(())
+    }
+
+    /// Fail unless the event log's hash chain verifies; replaying a damaged log would
+    /// materialize (or fork) history that never happened.
+    fn verify_chain_intact(&self) -> tm_types::Result<()> {
+        let report = self.log.verify_chain()?;
+        if report.is_valid() {
+            return Ok(());
+        }
+        Err(TmError::invariant(format!(
+            "Event chain is broken at seq {}: {}",
+            report.first_broken_seq.unwrap_or_default(),
+            report.detail.unwrap_or_default()
+        )))
     }
 
     /// Run [`crate::invariants::check_invariants`] against the current view.
@@ -3296,6 +3373,7 @@ impl Store {
         ticket: &TicketId,
         seq: u64,
     ) -> tm_types::Result<(Option<Ticket>, Option<GoalState>)> {
+        self.verify_chain_intact()?;
         let head = self.log.head()?;
         if seq == 0 || seq > head {
             return Err(TmError::invariant(format!(

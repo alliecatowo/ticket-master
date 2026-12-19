@@ -152,7 +152,7 @@ impl HumanApprovalSink for HeadlessApprovalSink {
     }
 }
 
-const ACP_TOML_FILENAME: &str = "acp.toml";
+pub(crate) const ACP_TOML_FILENAME: &str = "acp.toml";
 
 /// The `[agent]` table `acp.toml` names: which external ACP-speaking agent to launch and which
 /// ticket [`Role`] it should serve. Deliberately minimal compared to `browser.toml`'s
@@ -371,8 +371,9 @@ pub(crate) fn build_dispatcher_with_replay(
     let human = Arc::new(StdinApprovalSink {
         store: project.store.clone(),
     });
+    // An external ACP agent would answer from outside the cassette, so none is registered.
     let dispatcher =
-        build_dispatcher_with_fabric(project, handle, exec_root, steps, fabric, human)?;
+        build_dispatcher_with_acp(project, handle, exec_root, steps, fabric, human, false)?;
     Ok((dispatcher, mock))
 }
 
@@ -386,6 +387,18 @@ pub(crate) fn build_dispatcher_with_fabric(
     steps: Option<tokio::sync::mpsc::UnboundedSender<tm_agent::StepRecord>>,
     fabric: Arc<tm_provider::Fabric>,
     human_sink: Arc<dyn HumanApprovalSink>,
+) -> tm_types::Result<Arc<ExecutorDispatcher>> {
+    build_dispatcher_with_acp(project, handle, exec_root, steps, fabric, human_sink, true)
+}
+
+fn build_dispatcher_with_acp(
+    project: &Project,
+    handle: tokio::runtime::Handle,
+    exec_root: Option<&Path>,
+    steps: Option<tokio::sync::mpsc::UnboundedSender<tm_agent::StepRecord>>,
+    fabric: Arc<tm_provider::Fabric>,
+    human_sink: Arc<dyn HumanApprovalSink>,
+    allow_acp: bool,
 ) -> tm_types::Result<Arc<ExecutorDispatcher>> {
     let exec_root = execution_root(&project.root, exec_root);
     // Refuse to build a dispatcher — and thereby grant any ticket's `fs.*`/`edit.*`/`shell.*`
@@ -442,8 +455,10 @@ pub(crate) fn build_dispatcher_with_fabric(
     for role in Role::ALL {
         registry.register(role, builtin.clone());
     }
-    if let Some((role, acp_executor)) = optional_acp_executor(project, exec_root)? {
-        registry.register(role, acp_executor);
+    if allow_acp {
+        if let Some((role, acp_executor)) = optional_acp_executor(project, exec_root)? {
+            registry.register(role, acp_executor);
+        }
     }
 
     let context: Arc<dyn ContextPackSource> = Arc::new(ProjectContextPackSource {

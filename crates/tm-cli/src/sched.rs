@@ -960,7 +960,10 @@ async fn run_ticket_until(
     // - `acp.toml` overrides this exact role to an external ACP agent: that role is served by
     //   `AcpExecutor` instead of `BuiltinExecutor`'s fabric, so `providers.toml` never enters into
     //   it for this role either.
-    let acp_role = crate::dispatch::acp_override_role(project)?;
+    let acp_role = match args.replay {
+        Some(_) => None,
+        None => crate::dispatch::acp_override_role(project)?,
+    };
     if provider_preflight_applies(&executor_requirements, args.replay.is_some(), acp_role) {
         preflight_provider_or_fail(project, &ticket, executor_requirements.role)?;
     }
@@ -3582,6 +3585,38 @@ mod tests {
             strict.is_some(),
             "--strict-replay must turn cassette exhaustion into a hard error"
         );
+    }
+
+    /// A replay needs no provider configuration and must not reach an external ACP agent, so a
+    /// broken `providers.toml` or `acp.toml` does not block it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replay_ignores_provider_and_acp_configuration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = test_project(dir.path());
+        std::fs::write(project.state_dir.join("providers.toml"), "not toml [[[")
+            .expect("providers.toml");
+        std::fs::write(
+            project.root.join(crate::dispatch::ACP_TOML_FILENAME),
+            "not toml [[[",
+        )
+        .expect("acp.toml");
+
+        let built = crate::dispatch::build_dispatcher_with_replay(
+            &project,
+            tokio::runtime::Handle::current(),
+            None,
+            None,
+            tm_types::Role::CoderFast,
+            Cassette {
+                header: CassetteHeader {
+                    format_version: CASSETTE_FORMAT_VERSION,
+                    harness_epoch: None,
+                    recorded_at: project.clock.now(),
+                },
+                entries: Vec::new(),
+            },
+        );
+        assert!(built.is_ok(), "{:?}", built.err());
     }
 
     #[tokio::test]
