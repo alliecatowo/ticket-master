@@ -18,23 +18,104 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides which jobs have work to do on a pull request. Required checks (ts, web, vscode, swift,
+  # test (ubuntu-latest)) must always report, so jobs are never skipped or path-filtered; their
+  # steps are. Main pushes, unknown paths, mixed changes and a failed classification run everything.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.scope.outputs.rust }}
+      hygiene: ${{ steps.scope.outputs.hygiene }}
+      ts: ${{ steps.scope.outputs.ts }}
+      vscode: ${{ steps.scope.outputs.vscode }}
+      web: ${{ steps.scope.outputs.web }}
+      swift: ${{ steps.scope.outputs.swift }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Classify changed paths
+        id: scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          categories=""
+          docs_need_hygiene=false
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # HEAD is the PR merge commit, so HEAD^1..HEAD is what the PR changes.
+            git rev-parse --verify --quiet 'HEAD^2' >/dev/null
+            git diff --no-renames --name-only -z 'HEAD^1' HEAD > "$RUNNER_TEMP/changed"
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                # Read by a tm-wiki test and by hygiene's decision-number check.
+                docs/decisions/*) category=other ;;
+                # Scanned by `xtask hygiene`.
+                docs/*.md | SPEC.md | CLAUDE.md) category=docs docs_need_hygiene=true ;;
+                docs/* | site/* | README.md | CONTRIBUTING.md | CODE_OF_CONDUCT.md | SECURITY.md | INITIAL_VISION.md | LICENSE-*) category=docs ;;
+                clients/web/*) category=web ;;
+                clients/ts/*) category=ts ;;
+                clients/vscode/*) category=vscode ;;
+                clients/macos/*) category=swift ;;
+                *) category=other ;;
+              esac
+              categories+="$category"$'\n'
+            done < "$RUNNER_TEMP/changed"
+          fi
+          # Only a change set that falls entirely in one known category narrows anything.
+          scope="$(printf '%s' "$categories" | sort -u)"
+          case "$scope" in
+            docs | web | ts | vscode | swift) ;;
+            *) scope=all ;;
+          esac
+          rust=false hygiene=false ts=false vscode=false web=false swift=false
+          case "$scope" in
+            all) rust=true ts=true vscode=true web=true swift=true ;;
+            docs) hygiene="$docs_need_hygiene" ;;
+            web) web=true ;;
+            # The VS Code extension links the TS SDK.
+            ts) ts=true vscode=true ;;
+            vscode) vscode=true ;;
+            swift) swift=true ;;
+          esac
+          echo "scope: $scope"
+          printf '%s\n' "rust=$rust" "hygiene=$hygiene" "ts=$ts" "vscode=$vscode" "web=$web" "swift=$swift" | tee -a "$GITHUB_OUTPUT"
+
   test:
+    needs: [changes]
+    # Also runs when classification failed; the missing output then means "run".
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      RUN: ${{ needs.changes.result != 'success' || needs.changes.outputs.rust != 'false' }}
+      # A docs-only PR still has to pass the hygiene scan of docs/, once.
+      HYGIENE: ${{ matrix.os == 'ubuntu-latest' && needs.changes.outputs.hygiene == 'true' }}
     steps:
+      - if: env.RUN != 'true'
+        run: echo "Nothing in this pull request affects this job."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: env.RUN == 'true' || env.HYGIENE == 'true'
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        if: env.RUN == 'true' || env.HYGIENE == 'true'
         with:
           components: rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: env.RUN == 'true' || env.HYGIENE == 'true'
       - run: cargo fmt --all --check
+        if: env.RUN == 'true'
       - run: cargo clippy --workspace --all-targets -- -D warnings
+        if: env.RUN == 'true'
       - run: cargo test --workspace
+        if: env.RUN == 'true'
       - run: cargo run -p xtask -- hygiene
+        if: env.RUN == 'true' || env.HYGIENE == 'true'
       - name: Verify starter templates from the workspace lockfile cache
+        if: env.RUN == 'true'
         run: |
           CARGO_HOME="$(mktemp -d)"
           export CARGO_HOME
@@ -43,23 +124,41 @@ jobs:
           cargo test --locked --offline -j 2 -p tm-templates --test starter_templates
 
   audit:
+    needs: [changes]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    env:
+      RUN: ${{ needs.changes.result != 'success' || needs.changes.outputs.rust != 'false' }}
     steps:
+      - if: env.RUN != 'true'
+        run: echo "Nothing in this pull request affects this job."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: env.RUN == 'true'
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        if: env.RUN == 'true'
         with:
           tool: cargo-audit
       # Policy (and the two documented ignores) live in .cargo/audit.toml.
       - run: cargo audit --deny warnings
+        if: env.RUN == 'true'
 
   ts:
+    needs: [changes]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    env:
+      RUN: ${{ needs.changes.result != 'success' || needs.changes.outputs.ts != 'false' }}
     steps:
+      - if: env.RUN != 'true'
+        run: echo "Nothing in this pull request affects this job."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: env.RUN == 'true'
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: env.RUN == 'true'
         with:
           version: 11
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: env.RUN == 'true'
         with:
           node-version: 24
           cache: pnpm
@@ -68,17 +167,29 @@ jobs:
             clients/vscode/pnpm-lock.yaml
             clients/web/pnpm-lock.yaml
       - run: pnpm -C clients/ts install
+        if: env.RUN == 'true'
       - run: pnpm -C clients/ts test
+        if: env.RUN == 'true'
       - run: pnpm -C clients/ts build
+        if: env.RUN == 'true'
 
   vscode:
+    needs: [changes]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    env:
+      RUN: ${{ needs.changes.result != 'success' || needs.changes.outputs.vscode != 'false' }}
     steps:
+      - if: env.RUN != 'true'
+        run: echo "Nothing in this pull request affects this job."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: env.RUN == 'true'
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: env.RUN == 'true'
         with:
           version: 11
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: env.RUN == 'true'
         with:
           node-version: 24
           cache: pnpm
@@ -88,18 +199,31 @@ jobs:
             clients/web/pnpm-lock.yaml
       # The extension links the TS SDK (link:../ts), whose types live in its dist/.
       - run: pnpm -C clients/ts install && pnpm -C clients/ts build
+        if: env.RUN == 'true'
       - run: pnpm -C clients/vscode install
+        if: env.RUN == 'true'
       - run: pnpm -C clients/vscode test
+        if: env.RUN == 'true'
       - run: pnpm -C clients/vscode build
+        if: env.RUN == 'true'
 
   web:
+    needs: [changes]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    env:
+      RUN: ${{ needs.changes.result != 'success' || needs.changes.outputs.web != 'false' }}
     steps:
+      - if: env.RUN != 'true'
+        run: echo "Nothing in this pull request affects this job."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: env.RUN == 'true'
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: env.RUN == 'true'
         with:
           version: 11
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: env.RUN == 'true'
         with:
           node-version: 24
           cache: pnpm
@@ -108,11 +232,22 @@ jobs:
             clients/vscode/pnpm-lock.yaml
             clients/web/pnpm-lock.yaml
       - run: pnpm -C clients/web install
+        if: env.RUN == 'true'
       - run: pnpm -C clients/web test
+        if: env.RUN == 'true'
       - run: pnpm -C clients/web build
+        if: env.RUN == 'true'
 
   swift:
+    needs: [changes]
+    if: ${{ !cancelled() }}
     runs-on: macos-latest
+    env:
+      RUN: ${{ needs.changes.result != 'success' || needs.changes.outputs.swift != 'false' }}
     steps:
+      - if: env.RUN != 'true'
+        run: echo "Nothing in this pull request affects this job."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: env.RUN == 'true'
       - run: swift test --package-path clients/macos
+        if: env.RUN == 'true'
