@@ -142,6 +142,10 @@ fn starter_rust_lib_scaffolds_and_verifies() {
 #[ignore = "needs a Cargo home holding only the workspace lockfile: scripts/starter-proof.sh"]
 fn undeclared_dependency_fails_offline() {
     const UNDECLARED: &str = "humantime";
+    assert!(
+        !include_str!("../../../Cargo.lock").contains(&format!("name = \"{UNDECLARED}\"")),
+        "the workspace now locks {UNDECLARED}; pick another crate for this control"
+    );
     let template = Template::load(&starter_dir("rust-lib")).expect("loads rust-lib");
     let dest = tempfile::tempdir().expect("tempdir");
     let params = BTreeMap::from([

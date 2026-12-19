@@ -14,6 +14,8 @@ fresh_home="$(mktemp -d)"
 trap 'rm -rf -- "$fresh_home"' EXIT
 
 CARGO_HOME="$fresh_home" cargo fetch --locked
+# The offline harness build below needs the normal home populated too; a no-op in CI.
+cargo fetch --locked
 
 messages="$fresh_home/build-messages.json"
 cargo test --locked --offline -j 2 -p tm-templates --test starter_templates --no-run \
@@ -23,7 +25,7 @@ harness="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "sta
     | .executable // empty' "$messages")"
 
 if [[ ! -x "$harness" ]]; then
-    echo "starter-proof: did not get exactly one starter_templates test binary from cargo" >&2
+    echo "starter-proof: could not find the starter_templates test binary in cargo's output" >&2
     exit 1
 fi
 
