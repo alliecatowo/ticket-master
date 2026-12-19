@@ -631,20 +631,26 @@ async fn run_and_report(
         session: None,
     };
 
+    let mut cancel_seen = false;
     let result = {
         let mut exec_fut = executor.execute(task);
         tokio::select! {
             biased;
             _ = wait_for_shutdown(&mut shutdown_rx) => None,
             // A closed channel only means the heartbeat task ended; only a sent value cancels.
-            Ok(()) = &mut cancelled_rx => None,
+            Ok(()) = &mut cancelled_rx => {
+                cancel_seen = true;
+                None
+            }
             res = &mut exec_fut => Some(res),
         }
     };
     heartbeat_task.stop_and_join(stop_tx).await;
 
     // Cancelling already released the lease, and whatever the worker returned is discarded.
-    if cancelled_after_run(&store, &ticket).await {
+    // Cancellation is terminal, so once seen it is not read again: a failing read here must not
+    // turn a stopped run back into one to report or release.
+    if cancel_seen || cancelled_after_run(&store, &ticket).await {
         tracing::info!(%ticket, "ticket was cancelled; discarding the worker's run");
         return;
     }
