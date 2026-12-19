@@ -604,6 +604,19 @@ fn verify_artifact_blob(path: &Path, hash: &str) -> tm_types::Result<bool> {
     Ok(true)
 }
 
+/// A worker that finishes after its ticket was cancelled has nothing to add: once cancelled,
+/// only a human can attach artifacts or evidence to a ticket. Called inside the writing
+/// transaction, so a cancel cannot slip in between the check and the write.
+fn refuse_late_write(t: &Ticket, actor: &ParticipantId) -> tm_types::Result<()> {
+    if t.state == TicketState::Cancelled && !actor.is_human() {
+        return Err(TmError::conflict(format!(
+            "{} was cancelled; {actor} can no longer add to it",
+            t.id
+        )));
+    }
+    Ok(())
+}
+
 /// The events that cancel `t`. A cancelled ticket is terminal, so its claim ends in the same
 /// transaction: a lease left behind would keep its resource claims held and keep accepting
 /// heartbeats.
@@ -2354,6 +2367,9 @@ impl Store {
                 if view.artifacts.contains_key(&id) {
                     return Err(TmError::conflict(format!("artifact ID {id} is already in use")));
                 }
+                if let Some(t) = ticket.as_ref().and_then(|t| view.tickets.get(t)) {
+                    refuse_late_write(t, &actor)?;
+                }
 
                 Ok(vec![EventDraft::new(
                     actor,
@@ -2436,11 +2452,6 @@ impl Store {
     /// and artifact. The existence check and append share the same transaction.
     ///
     /// Returns no events when the link already exists.
-    ///
-    /// # Errors
-    /// `TmError::conflict` if the ticket has been cancelled; nothing is recorded. The refusal is
-    /// specific to this executor path: [`Store::attach_evidence`], a deliberate annotation with a
-    /// stated kind, stays available on a cancelled ticket.
     pub fn attach_executor_evidence_if_missing(
         &self,
         ticket: &TicketId,
@@ -2478,12 +2489,7 @@ impl Store {
                 .tickets
                 .get(ticket)
                 .ok_or_else(|| TmError::not_found("ticket", ticket))?;
-            // A worker that finishes after its ticket was cancelled has nothing to add.
-            if explicit_kind.is_none() && t.state == TicketState::Cancelled {
-                return Err(TmError::conflict(format!(
-                    "{ticket} was cancelled; late executor evidence is not recorded"
-                )));
-            }
+            refuse_late_write(t, &actor)?;
             let stored_artifact = view
                 .artifacts
                 .get(artifact)
@@ -7877,25 +7883,44 @@ mod tests {
         }
         assert!(store.view().expect("view").leases.is_empty());
         assert!(store.is_cancelled(&first).expect("is_cancelled"));
-        assert!(!store.is_cancelled(&second).expect("is_cancelled"));
-        let report = store
+        store
             .store_artifact(
                 ArtifactKind::Report,
                 "text/plain".into(),
+                b"why it was dropped".to_vec(),
+                serde_json::json!({}),
+                Some(first.clone()),
+                ParticipantId::new("human:alice").expect("participant"),
+            )
+            .expect("a human can still annotate a cancelled ticket");
+        assert!(!store.is_cancelled(&second).expect("is_cancelled"));
+        let late = store.view().expect("view").artifacts.keys().next().cloned();
+        let late = late.expect("the human's artifact");
+        // Every write a late worker could make is refused in its own transaction.
+        let head = store.view_with_head().expect("head").1;
+        assert!(matches!(
+            store.store_artifact(
+                ArtifactKind::Patch,
+                "text/x-diff".into(),
                 b"late".to_vec(),
                 serde_json::json!({}),
                 Some(first.clone()),
                 worker.clone(),
-            )
-            .expect("store_artifact");
-        let late = report[0]
-            .payload
-            .as_artifact_created()
-            .expect("artifact.created")
-            .artifact
-            .clone();
-        // Every write a late worker could make is refused in its own transaction.
-        let head = store.view_with_head().expect("head").1;
+            ),
+            Err(TmError::Conflict(_))
+        ));
+        for actor in [worker.clone(), ParticipantId::system()] {
+            assert!(matches!(
+                store.attach_evidence(
+                    &first,
+                    EvidenceKind::CommandOutput,
+                    &late,
+                    "late".into(),
+                    actor
+                ),
+                Err(TmError::Conflict(_))
+            ));
+        }
         assert!(matches!(
             store.attach_executor_evidence_if_missing(&first, &late, "late".into(), worker.clone()),
             Err(TmError::Conflict(_))

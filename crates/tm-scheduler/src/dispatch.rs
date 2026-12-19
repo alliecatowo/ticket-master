@@ -473,18 +473,29 @@ fn heartbeat_interval(ttl_seconds: u32) -> Duration {
 /// process. Much shorter than the heartbeat so `tm ticket cancel` stops the work promptly.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// An unreadable store counts as not cancelled: the writes that follow still go through the
-/// state machine, which refuses to move a cancelled ticket.
-fn ticket_cancelled(store: &Store, ticket: &TicketId) -> bool {
-    store.is_cancelled(ticket).unwrap_or_else(|error| {
-        tracing::warn!(%ticket, error = %error, "could not check whether the ticket was cancelled");
-        false
-    })
+/// The read runs on the blocking pool, so a busy database cannot stall runtime threads.
+///
+/// Failing to read counts as not cancelled, and that is safe: every write a run can make (state
+/// changes, artifacts and evidence) is refused for a cancelled ticket inside its own
+/// transaction. A missed read only delays stopping the worker until the next poll.
+async fn ticket_cancelled(store: &Arc<Store>, ticket: &TicketId) -> bool {
+    let (store, id) = (Arc::clone(store), ticket.clone());
+    match tokio::task::spawn_blocking(move || store.is_cancelled(&id)).await {
+        Ok(Ok(cancelled)) => cancelled,
+        Ok(Err(error)) => {
+            tracing::debug!(%ticket, %error, "could not check whether the ticket was cancelled");
+            false
+        }
+        Err(error) => {
+            tracing::debug!(%ticket, %error, "cancellation check did not finish");
+            false
+        }
+    }
 }
 
 /// Resolve once `ticket` has been cancelled.
-async fn wait_for_cancel(store: &Store, ticket: &TicketId) {
-    while !ticket_cancelled(store, ticket) {
+async fn wait_for_cancel(store: &Arc<Store>, ticket: &TicketId) {
+    while !ticket_cancelled(store, ticket).await {
         tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
     }
 }
@@ -561,7 +572,7 @@ async fn run_and_report(
                     biased;
                     _ = &mut stop_rx => break,
                     _ = poll.tick() => {
-                        if ticket_cancelled(&store, &ticket) {
+                        if ticket_cancelled(&store, &ticket).await {
                             let _ = cancelled_tx.send(());
                             break;
                         }
@@ -614,7 +625,7 @@ async fn run_and_report(
     heartbeat_task.stop_and_join(stop_tx).await;
 
     // Cancelling already released the lease, and whatever the worker returned is discarded.
-    if ticket_cancelled(&store, &ticket) {
+    if ticket_cancelled(&store, &ticket).await {
         tracing::info!(%ticket, "ticket was cancelled; discarding the worker's run");
         return;
     }
@@ -666,7 +677,7 @@ enum OutcomeReport {
 /// effort, never load-bearing for the submission itself (see that function's own doc comment for
 /// why it cannot fail this path).
 async fn report_outcome(
-    store: &Store,
+    store: &Arc<Store>,
     ticket: &TicketId,
     t: &Ticket,
     result: tm_types::Result<ExecutorOutcome>,
@@ -735,6 +746,9 @@ async fn report_outcome(
                     }
                 }
                 Err(e) => {
+                    if ticket_cancelled(store, ticket).await {
+                        return OutcomeReport::Completed;
+                    }
                     if let Err(store_err) = store.record_failure(
                         ticket,
                         FailureClass::Other,
@@ -1025,7 +1039,7 @@ enum VerificationOutcome {
 /// verification against the work ticket itself. The subsequent human audit remains distinct from
 /// the worker that submitted it.
 async fn run_automatic_verification(
-    store: &Store,
+    store: &Arc<Store>,
     ticket: &TicketId,
     t: &Ticket,
     repo_root: Option<&std::path::Path>,
@@ -1091,7 +1105,7 @@ async fn run_automatic_verification(
         }
     }
 
-    if ticket_cancelled(store, ticket) {
+    if ticket_cancelled(store, ticket).await {
         return VerificationOutcome::Completed;
     }
 
