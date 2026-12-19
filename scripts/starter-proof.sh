@@ -18,11 +18,12 @@ CARGO_HOME="$fresh_home" cargo fetch --locked
 messages="$fresh_home/build-messages.json"
 cargo test --locked --offline -j 2 -p tm-templates --test starter_templates --no-run \
     --message-format=json-render-diagnostics >"$messages"
-harness="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "starter_templates")
+harness="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "starter_templates"
+    and .profile.test)
     | .executable // empty' "$messages")"
 
 if [[ ! -x "$harness" ]]; then
-    echo "starter-proof: cargo reported no starter_templates test binary (is jq installed?)" >&2
+    echo "starter-proof: did not get exactly one starter_templates test binary from cargo" >&2
     exit 1
 fi
 
