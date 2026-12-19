@@ -73,8 +73,7 @@ Or let `scripts/install.sh` do the download, checksum verification and layout fo
 `${PREFIX:-$HOME/.local}`:
 
 ```sh
-gh auth login   # once: the script downloads via the gh CLI
-scripts/install.sh
+scripts/install.sh   # downloads with curl; no GitHub login needed
 ```
 
 `mise run release` builds the same tarball layout locally. See [`docs/install.md`](docs/install.md)

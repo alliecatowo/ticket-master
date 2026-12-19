@@ -42,8 +42,8 @@ tar -xzf tm-aarch64-apple-darwin.tar.gz
 ./tm-aarch64-apple-darwin/bin/tm --version
 ```
 
-Each tarball has a `.sha256` beside it. Or clone the repo and run `scripts/install.sh` (needs an authenticated
-[`gh`](https://cli.github.com/)). It detects your OS and architecture, downloads the matching asset, verifies its
+Each tarball has a `.sha256` beside it. Or clone the repo and run `scripts/install.sh` (no GitHub login
+needed). It detects your OS and architecture, downloads the matching asset, verifies its
 checksum and installs into `${PREFIX:-$HOME/.local}` (`bin/tm`, `share/tm/web`). Pass a tarball path to install
 from a local file instead.
 
