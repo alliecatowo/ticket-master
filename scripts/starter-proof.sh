@@ -21,5 +21,12 @@ cargo test --locked --offline -j 2 -p tm-templates --test starter_templates --no
 harness="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "starter_templates")
     | .executable // empty' "$messages")"
 
+if [[ ! -x "$harness" ]]; then
+    echo "starter-proof: cargo reported no starter_templates test binary (is jq installed?)" >&2
+    exit 1
+fi
+
+# Run from the package directory, as `cargo test` would.
+cd crates/tm-templates
 # --include-ignored adds the negative control, which only holds against the fresh home.
 CARGO_HOME="$fresh_home" "$harness" --include-ignored
