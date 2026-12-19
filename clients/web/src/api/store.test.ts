@@ -51,6 +51,21 @@ describe("ProjectStore", () => {
     expect(empty.snapshot().historyReady).toBe(true);
   });
 
+  it("replays when the log moves backward during a partial history replay", () => {
+    const store = new ProjectStore();
+    store.seed({ ...snapshot, head: 10 });
+    store.apply(event({ seq: 1 }));
+    expect(store.seed({ ...snapshot, head: 2 })).toBe("replay");
+    expect(store.cursor()).toBe(0);
+    store.apply(event({ seq: 1 }));
+    store.apply(event({ seq: 2 }));
+    // A live event after the new head reaches the projection immediately.
+    expect(
+      store.apply(event({ seq: 3, payload: { ticket: "T-1", from: "leased", to: "running" } })),
+    ).toBe(true);
+    expect(store.snapshot().tickets.get("T-1")?.state).toBe("running");
+  });
+
   it("never folds the same event twice (a replayed overlap after a reconnect)", () => {
     const store = new ProjectStore();
     store.seed(snapshot);

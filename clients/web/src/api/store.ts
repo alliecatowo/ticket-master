@@ -102,13 +102,15 @@ export class ProjectStore {
 
   /**
    * Replace the materialized tickets, leases and evidence with a `GET /state` snapshot. Returns
-   * `"replay"` when the snapshot is behind what this store has already read — the server's log
+   * `"replay"` when the snapshot is behind the last head this store observed — the server's log
    * is not the one it was reading (a different project, or a reset) — in which case history is
    * cleared and the caller must stream again from 0.
    */
   seed(snapshot: StateSnapshot): "resume" | "replay" {
     let outcome: "resume" | "replay" = "resume";
-    if (snapshot.head < this.historySeq) {
+    // Compare with the last head observed, not just the history cursor: a partial replay can
+    // leave the cursor below a log that has since moved backward.
+    if (snapshot.head < this.head) {
       this.historySeq = 0;
       this.activity.clear();
       this.timelines.clear();
